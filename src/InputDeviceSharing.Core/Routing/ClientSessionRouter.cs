@@ -48,6 +48,8 @@ public sealed class ClientSessionRouter : IAsyncDisposable
 
     public event Action<bool>? FocusActiveChanged;
 
+    public event Action<PointInt>? RemoteCursorMoved;
+
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -204,6 +206,8 @@ public sealed class ClientSessionRouter : IAsyncDisposable
         {
             FocusActiveChanged?.Invoke(true);
         }
+
+        RemoteCursorMoved?.Invoke(entryPosition);
     }
 
     private async Task HandleMouseMoveRelativeAsync(
@@ -248,6 +252,7 @@ public sealed class ClientSessionRouter : IAsyncDisposable
         }
 
         _injector.InjectMouseMoveAbsolute(clamped.X, clamped.Y);
+        RemoteCursorMoved?.Invoke(clamped);
     }
 
     private void ReleaseKeysAndDeactivate()

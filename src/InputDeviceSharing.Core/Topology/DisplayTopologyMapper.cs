@@ -8,7 +8,7 @@ namespace InputDeviceSharing.Core.Topology;
 /// </summary>
 public static class DisplayTopologyMapper
 {
-    public const int DefaultInsetPixels = 2;
+    public const int DefaultInsetPixels = 12;
 
     public static ScreenEdge OppositeEdge(ScreenEdge edge) => edge switch
     {

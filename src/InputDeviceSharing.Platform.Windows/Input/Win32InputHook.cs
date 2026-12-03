@@ -35,6 +35,7 @@ public sealed class Win32InputHook : IInputCapture
     private Task? _consumerTask;
 
     private bool _suppressLocalInput;
+    private long _suppressionEpoch;
     private long _packedAnchor;
     private long _packedLastCursor;
     private bool _hasLastCursor;
@@ -117,27 +118,35 @@ public sealed class Win32InputHook : IInputCapture
     {
         if (suppress)
         {
-            PointInt anchor;
+            PointInt requestedAnchor;
             if (anchorPosition.HasValue)
             {
-                anchor = anchorPosition.Value;
+                requestedAnchor = anchorPosition.Value;
+                _ = NativeMethods.SetCursorPos(requestedAnchor.X, requestedAnchor.Y);
             }
             else if (NativeMethods.GetCursorPos(out NativeMethods.POINT pt))
             {
-                anchor = new PointInt(pt.X, pt.Y);
+                requestedAnchor = new PointInt(pt.X, pt.Y);
             }
             else
             {
-                anchor = new PointInt(0, 0);
+                requestedAnchor = new PointInt(0, 0);
             }
 
-            Interlocked.Exchange(ref _packedAnchor, PackPoint(anchor.X, anchor.Y));
-            _ = NativeMethods.SetCursorPos(anchor.X, anchor.Y);
+            // SetCursorPos 後の実際の OS カーソル位置を基準アンカーに採用し、
+            // 昇格ウィンドウや DPI 補正による 1px 以上のズレ・巨大デルタ暴走を防ぐ。
+            PointInt effectiveAnchor = NativeMethods.GetCursorPos(out NativeMethods.POINT actualPt)
+                ? new PointInt(actualPt.X, actualPt.Y)
+                : requestedAnchor;
+
+            Interlocked.Exchange(ref _packedAnchor, PackPoint(effectiveAnchor.X, effectiveAnchor.Y));
+            Interlocked.Increment(ref _suppressionEpoch);
             Volatile.Write(ref _suppressLocalInput, true);
         }
         else
         {
             Volatile.Write(ref _suppressLocalInput, false);
+            Interlocked.Increment(ref _suppressionEpoch);
             Volatile.Write(ref _hasLastCursor, false);
             _emergencyHotkeyDetector.Reset();
         }
@@ -312,13 +321,14 @@ public sealed class Win32InputHook : IInputCapture
 
                         if (Volatile.Read(ref _suppressLocalInput))
                         {
+                            long epoch = Volatile.Read(ref _suppressionEpoch);
                             KeyboardInputEvent keyEvent = Win32KeyMapper.FromHook(
                                 kbd.VkCode,
                                 kbd.ScanCode,
                                 kbd.Flags,
                                 isKeyUp);
 
-                            _eventChannel?.Writer.TryWrite(HookEventItem.Key(keyEvent));
+                            _eventChannel?.Writer.TryWrite(HookEventItem.Key(keyEvent, epoch));
                             return (nint)1;
                         }
                     }
@@ -351,23 +361,37 @@ public sealed class Win32InputHook : IInputCapture
 
                     if (msg == NativeMethods.WmMouseMove)
                     {
+                        long epoch = Volatile.Read(ref _suppressionEpoch);
                         if (suppress)
                         {
-                            (int anchorX, int anchorY) = UnpackPoint(Interlocked.Read(ref _packedAnchor));
+                            // ライブ OS カーソル位置を基準にして差分を算出することで、
+                            // SetCursorPos 失敗・他アプリによる移動時にも巨大デルタ暴走を防ぐ。
+                            int refX;
+                            int refY;
+                            if (NativeMethods.GetCursorPos(out NativeMethods.POINT currentOsPt))
+                            {
+                                refX = currentOsPt.X;
+                                refY = currentOsPt.Y;
+                            }
+                            else
+                            {
+                                (refX, refY) = UnpackPoint(Interlocked.Read(ref _packedAnchor));
+                            }
+
                             if (AnchorDeltaCalculator.TryCalculateDelta(
                                     ms.Pt.X,
                                     ms.Pt.Y,
-                                    anchorX,
-                                    anchorY,
+                                    refX,
+                                    refY,
                                     out int dx,
                                     out int dy))
                             {
                                 _eventChannel?.Writer.TryWrite(
-                                    HookEventItem.MouseMove(new MouseMoveEvent(ms.Pt.X, ms.Pt.Y, dx, dy)));
-                                return (nint)1;
+                                    HookEventItem.MouseMove(new MouseMoveEvent(ms.Pt.X, ms.Pt.Y, dx, dy), epoch));
                             }
 
-                            return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+                            // 抑止中は必ず OS 側のカーソル移動を止めてアンカーに留める
+                            return (nint)1;
                         }
                         else
                         {
@@ -388,15 +412,16 @@ public sealed class Win32InputHook : IInputCapture
                             }
 
                             _eventChannel?.Writer.TryWrite(
-                                HookEventItem.MouseMove(new MouseMoveEvent(ms.Pt.X, ms.Pt.Y, dx, dy)));
+                                HookEventItem.MouseMove(new MouseMoveEvent(ms.Pt.X, ms.Pt.Y, dx, dy), epoch));
                         }
                     }
                     else if (suppress)
                     {
+                        long epoch = Volatile.Read(ref _suppressionEpoch);
                         if (TryMapMouseButton(msg, ms.MouseData, out MouseButton button, out bool isDown))
                         {
                             _eventChannel?.Writer.TryWrite(
-                                HookEventItem.MouseButton(new MouseButtonEvent(button, isDown)));
+                                HookEventItem.MouseButton(new MouseButtonEvent(button, isDown), epoch));
                             return (nint)1;
                         }
 
@@ -404,7 +429,7 @@ public sealed class Win32InputHook : IInputCapture
                         {
                             short deltaY = unchecked((short)((ms.MouseData >> 16) & 0xFFFF));
                             _eventChannel?.Writer.TryWrite(
-                                HookEventItem.MouseWheel(new MouseWheelEvent(0, deltaY)));
+                                HookEventItem.MouseWheel(new MouseWheelEvent(0, deltaY), epoch));
                             return (nint)1;
                         }
 
@@ -412,7 +437,7 @@ public sealed class Win32InputHook : IInputCapture
                         {
                             short deltaX = unchecked((short)((ms.MouseData >> 16) & 0xFFFF));
                             _eventChannel?.Writer.TryWrite(
-                                HookEventItem.MouseWheel(new MouseWheelEvent(deltaX, 0)));
+                                HookEventItem.MouseWheel(new MouseWheelEvent(deltaX, 0), epoch));
                             return (nint)1;
                         }
                     }
@@ -436,6 +461,12 @@ public sealed class Win32InputHook : IInputCapture
             {
                 try
                 {
+                    if (item.Kind != HookEventKind.EmergencyReturn &&
+                        item.Epoch != Volatile.Read(ref _suppressionEpoch))
+                    {
+                        continue;
+                    }
+
                     switch (item.Kind)
                     {
                         case HookEventKind.MouseMove:
@@ -544,6 +575,8 @@ public sealed class Win32InputHook : IInputCapture
     {
         public HookEventKind Kind { get; init; }
 
+        public long Epoch { get; init; }
+
         public int X { get; init; }
 
         public int Y { get; init; }
@@ -562,32 +595,36 @@ public sealed class Win32InputHook : IInputCapture
 
         public KeyFlags KeyFlags { get; init; }
 
-        public static HookEventItem MouseMove(MouseMoveEvent e) => new()
+        public static HookEventItem MouseMove(MouseMoveEvent e, long epoch) => new()
         {
             Kind = HookEventKind.MouseMove,
+            Epoch = epoch,
             X = e.X,
             Y = e.Y,
             DeltaX = e.DeltaX,
             DeltaY = e.DeltaY,
         };
 
-        public static HookEventItem MouseButton(MouseButtonEvent e) => new()
+        public static HookEventItem MouseButton(MouseButtonEvent e, long epoch) => new()
         {
             Kind = HookEventKind.MouseButton,
+            Epoch = epoch,
             Button = e.Button,
             IsDown = e.IsDown,
         };
 
-        public static HookEventItem MouseWheel(MouseWheelEvent e) => new()
+        public static HookEventItem MouseWheel(MouseWheelEvent e, long epoch) => new()
         {
             Kind = HookEventKind.MouseWheel,
+            Epoch = epoch,
             DeltaX = e.DeltaX,
             DeltaY = e.DeltaY,
         };
 
-        public static HookEventItem Key(KeyboardInputEvent e) => new()
+        public static HookEventItem Key(KeyboardInputEvent e, long epoch) => new()
         {
             Kind = HookEventKind.Key,
+            Epoch = epoch,
             VirtualKey = e.VirtualKey,
             ScanCode = e.ScanCode,
             KeyFlags = e.Flags,

@@ -12,10 +12,14 @@ namespace InputDeviceSharing.Core.Routing;
 /// </summary>
 public sealed class HostSessionRouter : IAsyncDisposable
 {
+    public static readonly TimeSpan DefaultReentryCooldown = TimeSpan.FromMilliseconds(150);
+
     private readonly IInputCapture _capture;
     private readonly IDisplayTopologyProvider _displayTopology;
     private readonly ITransportSession _session;
     private readonly RoutingStateMachine _stateMachine;
+    private readonly TimeSpan _reentryCooldown;
+    private readonly TimeProvider _timeProvider;
     private readonly Lock _sync = new();
     private readonly Channel<ProtocolMessage> _outgoingChannel = Channel.CreateUnbounded<ProtocolMessage>(
         new UnboundedChannelOptions
@@ -29,6 +33,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
     private Task? _receiveLoopTask;
     private RoutingState _publishedState;
     private PeerId? _publishedActivePeerId;
+    private DateTimeOffset _reentryBlockedUntilUtc = DateTimeOffset.MinValue;
+    private long _forwardedEventCount;
     private bool _started;
     private int _disposed;
 
@@ -36,8 +42,10 @@ public sealed class HostSessionRouter : IAsyncDisposable
         IInputCapture capture,
         IDisplayTopologyProvider displayTopology,
         ITransportSession session,
-        PeerLinkConfig peerLink)
-        : this(capture, displayTopology, session, new RoutingStateMachine(peerLink))
+        PeerLinkConfig peerLink,
+        TimeSpan? reentryCooldown = null,
+        TimeProvider? timeProvider = null)
+        : this(capture, displayTopology, session, new RoutingStateMachine(peerLink), reentryCooldown, timeProvider)
     {
     }
 
@@ -45,8 +53,10 @@ public sealed class HostSessionRouter : IAsyncDisposable
         IInputCapture capture,
         IDisplayTopologyProvider displayTopology,
         ITransportSession session,
-        IReadOnlyList<PeerLinkConfig> peerLinks)
-        : this(capture, displayTopology, session, new RoutingStateMachine(peerLinks))
+        IReadOnlyList<PeerLinkConfig> peerLinks,
+        TimeSpan? reentryCooldown = null,
+        TimeProvider? timeProvider = null)
+        : this(capture, displayTopology, session, new RoutingStateMachine(peerLinks), reentryCooldown, timeProvider)
     {
     }
 
@@ -54,15 +64,21 @@ public sealed class HostSessionRouter : IAsyncDisposable
         IInputCapture capture,
         IDisplayTopologyProvider displayTopology,
         ITransportSession session,
-        RoutingStateMachine stateMachine)
+        RoutingStateMachine stateMachine,
+        TimeSpan? reentryCooldown = null,
+        TimeProvider? timeProvider = null)
     {
         _capture = capture ?? throw new ArgumentNullException(nameof(capture));
         _displayTopology = displayTopology ?? throw new ArgumentNullException(nameof(displayTopology));
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _stateMachine = stateMachine ?? throw new ArgumentNullException(nameof(stateMachine));
+        _reentryCooldown = reentryCooldown ?? DefaultReentryCooldown;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _publishedState = _stateMachine.State;
         _publishedActivePeerId = _stateMachine.ActiveRemotePeerId;
     }
+
+    public long ForwardedEventCount => Interlocked.Read(ref _forwardedEventCount);
 
     public RoutingState CurrentState
     {
@@ -202,6 +218,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
             {
                 if (e.DeltaX != 0 || e.DeltaY != 0)
                 {
+                    Interlocked.Increment(ref _forwardedEventCount);
                     _outgoingChannel.Writer.TryWrite(new MouseMoveRelativeMessage(e.DeltaX, e.DeltaY));
                 }
 
@@ -211,6 +228,15 @@ public sealed class HostSessionRouter : IAsyncDisposable
             if (currentState != RoutingState.LocalActive)
             {
                 return;
+            }
+
+            var nowUtc = _timeProvider.GetUtcNow();
+            lock (_sync)
+            {
+                if (nowUtc < _reentryBlockedUntilUtc)
+                {
+                    return;
+                }
             }
 
             var monitors = _displayTopology.GetMonitors();
@@ -307,6 +333,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
             previousPeer = _stateMachine.TriggerEmergencyReturn();
             newState = _stateMachine.State;
             newPeer = _stateMachine.ActiveRemotePeerId;
+            _reentryBlockedUntilUtc = _timeProvider.GetUtcNow() + _reentryCooldown;
         }
 
         PublishStateAndNotify(newState, newPeer);
@@ -404,6 +431,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
 
             newState = _stateMachine.State;
             newPeer = _stateMachine.ActiveRemotePeerId;
+            _reentryBlockedUntilUtc = _timeProvider.GetUtcNow() + _reentryCooldown;
         }
 
         _capture.SetSuppressLocalInput(false);

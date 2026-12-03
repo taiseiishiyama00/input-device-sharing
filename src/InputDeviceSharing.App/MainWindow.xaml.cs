@@ -1,6 +1,8 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using InputDeviceSharing.Platform.Windows.Display;
 using InputDeviceSharing.Protocol;
 
 namespace InputDeviceSharing.App;
@@ -8,6 +10,7 @@ namespace InputDeviceSharing.App;
 public partial class MainWindow : Window
 {
     private readonly M1SessionController _controller;
+    private readonly DispatcherTimer _diagnosticsTimer;
 
     public MainWindow()
     {
@@ -17,6 +20,16 @@ public partial class MainWindow : Window
         _controller.StatusChanged += OnControllerStatusChanged;
 
         LocalIpTextBox.Text = M1SessionController.GetLocalIPv4Summary();
+        MonitorSummaryTextBlock.Text = $"モニター: {M1SessionController.GetMonitorSummary()}";
+        DiagnosticsTextBlock.Text = _controller.GetDiagnosticsSnapshot();
+
+        _diagnosticsTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(200),
+        };
+        _diagnosticsTimer.Tick += (_, _) => DiagnosticsTextBlock.Text = _controller.GetDiagnosticsSnapshot();
+        _diagnosticsTimer.Start();
+
         UpdateInputFieldStates(isRunning: false);
     }
 
@@ -54,6 +67,7 @@ public partial class MainWindow : Window
         }
 
         ScreenEdge exitEdge = GetSelectedEdge();
+        SoftwareCursorMode cursorMode = GetSelectedSoftwareCursorMode();
         UpdateInputFieldStates(isRunning: true);
 
         try
@@ -64,7 +78,7 @@ public partial class MainWindow : Window
             }
             else
             {
-                await _controller.StartClientAsync(port, psk);
+                await _controller.StartClientAsync(port, psk, cursorMode);
             }
         }
         catch (OperationCanceledException)
@@ -94,6 +108,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        _diagnosticsTimer.Stop();
         _controller.StatusChanged -= OnControllerStatusChanged;
         _controller.EmergencyStopSync();
         base.OnClosing(e);
@@ -115,6 +130,17 @@ public partial class MainWindow : Window
         return ScreenEdge.Right;
     }
 
+    private SoftwareCursorMode GetSelectedSoftwareCursorMode()
+    {
+        if (SoftwareCursorComboBox.SelectedItem is ComboBoxItem { Tag: string tag } &&
+            Enum.TryParse<SoftwareCursorMode>(tag, out var parsed))
+        {
+            return parsed;
+        }
+
+        return SoftwareCursorMode.Auto;
+    }
+
     private void UpdateInputFieldStates(bool isRunning)
     {
         bool isHost = HostModeRadio.IsChecked == true;
@@ -123,6 +149,7 @@ public partial class MainWindow : Window
         ClientModeRadio.IsEnabled = !isRunning;
         RemoteIpTextBox.IsEnabled = !isRunning && isHost;
         EdgeComboBox.IsEnabled = !isRunning && isHost;
+        SoftwareCursorComboBox.IsEnabled = !isRunning && !isHost;
         PortTextBox.IsEnabled = !isRunning;
         PskPasswordBox.IsEnabled = !isRunning;
 

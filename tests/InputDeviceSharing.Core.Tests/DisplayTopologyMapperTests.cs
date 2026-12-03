@@ -149,9 +149,9 @@ public sealed class DisplayTopologyMapperTests
         var aboveOne = DisplayTopologyMapper.MapEntryPosition(SingleFullHd, ScreenEdge.Left, 9.0);
         var nan = DisplayTopologyMapper.MapEntryPosition(SingleFullHd, ScreenEdge.Left, double.NaN);
 
-        Assert.Equal(new PointInt(2, 0), belowZero);
-        Assert.Equal(new PointInt(2, 1079), aboveOne);
-        Assert.Equal(new PointInt(2, 540), nan);
+        Assert.Equal(new PointInt(DisplayTopologyMapper.DefaultInsetPixels, 0), belowZero);
+        Assert.Equal(new PointInt(DisplayTopologyMapper.DefaultInsetPixels, 1079), aboveOne);
+        Assert.Equal(new PointInt(DisplayTopologyMapper.DefaultInsetPixels, 540), nan);
     }
 
     [Fact]

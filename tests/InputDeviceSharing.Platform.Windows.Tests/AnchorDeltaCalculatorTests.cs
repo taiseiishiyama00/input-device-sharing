@@ -75,4 +75,27 @@ public sealed class AnchorDeltaCalculatorTests
         Assert.Equal(expectedDx, dx);
         Assert.Equal(expectedDy, dy);
     }
+
+    [Theory]
+    [InlineData(1919, 540, 960, 540)]
+    [InlineData(0, 540, 960, 540)]
+    [InlineData(960, 1800, 960, 540)]
+    public void TryCalculateDelta_AbnormallyLargeWarpSpike_IsRejected(
+        int currentX,
+        int currentY,
+        int anchorX,
+        int anchorY)
+    {
+        bool moved = AnchorDeltaCalculator.TryCalculateDelta(
+            currentX,
+            currentY,
+            anchorX,
+            anchorY,
+            out int dx,
+            out int dy);
+
+        Assert.False(moved);
+        Assert.Equal(0, dx);
+        Assert.Equal(0, dy);
+    }
 }

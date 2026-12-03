@@ -12,6 +12,12 @@ namespace InputDeviceSharing.Platform.Windows.Input;
 public sealed class Win32InputInjector : IInputInjector
 {
     private readonly PressedKeyTracker _pressedKeyTracker = new();
+    private long _injectedMouseMoveCount;
+    private long _failedSendInputCount;
+
+    public long InjectedMouseMoveCount => Interlocked.Read(ref _injectedMouseMoveCount);
+
+    public long FailedSendInputCount => Interlocked.Read(ref _failedSendInputCount);
 
     public unsafe void InjectMouseMoveAbsolute(int x, int y)
     {
@@ -22,6 +28,7 @@ public sealed class Win32InputInjector : IInputInjector
 
         if (virtualWidth <= 0 || virtualHeight <= 0)
         {
+            _ = NativeMethods.SetCursorPos(x, y);
             return;
         }
 
@@ -49,7 +56,20 @@ public sealed class Win32InputInjector : IInputInjector
             },
         };
 
-        _ = NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>());
+        uint sent = NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>());
+        if (sent == 0)
+        {
+            Interlocked.Increment(ref _failedSendInputCount);
+            _ = NativeMethods.SetCursorPos(x, y);
+        }
+        else if (NativeMethods.GetCursorPos(out NativeMethods.POINT actual) &&
+                 (Math.Abs(actual.X - x) > 2 || Math.Abs(actual.Y - y) > 2))
+        {
+            // 混在 DPI 環境等で SendInput の正規化座標が目標とズレた場合は SetCursorPos で補正する
+            _ = NativeMethods.SetCursorPos(x, y);
+        }
+
+        Interlocked.Increment(ref _injectedMouseMoveCount);
     }
 
     public unsafe void InjectMouseMoveRelative(int deltaX, int deltaY)
@@ -101,7 +121,10 @@ public sealed class Win32InputInjector : IInputInjector
             },
         };
 
-        _ = NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>());
+        if (NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>()) == 0)
+        {
+            Interlocked.Increment(ref _failedSendInputCount);
+        }
     }
 
     public unsafe void InjectMouseWheel(int deltaX, int deltaY)
@@ -167,7 +190,10 @@ public sealed class Win32InputInjector : IInputInjector
             },
         };
 
-        _ = NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>());
+        if (NativeMethods.SendInput(1, &input, Marshal.SizeOf<NativeMethods.INPUT>()) == 0)
+        {
+            Interlocked.Increment(ref _failedSendInputCount);
+        }
     }
 
     public unsafe void ReleaseAllPressedKeys()

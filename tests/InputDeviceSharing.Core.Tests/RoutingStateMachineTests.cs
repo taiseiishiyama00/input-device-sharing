@@ -53,11 +53,11 @@ public sealed class RoutingStateMachineTests
         Assert.False(sm.HandleFocusReturn(new FocusReturnMessage(ClientLeft, ScreenEdge.Right, 0.5), HostMonitors, out _));
         Assert.Equal(RoutingState.RemoteActive, sm.State);
 
-        // ClientRight からの復帰 -> ホスト右端 (1917, 540) へ戻る
+        // ClientRight からの復帰 -> ホスト右端 (1907, 540) へ戻る（insetPixels=12）
         Assert.True(sm.HandleFocusReturn(new FocusReturnMessage(ClientRight, ScreenEdge.Left, 0.5), HostMonitors, out var returnRightPos));
         Assert.Equal(RoutingState.LocalActive, sm.State);
         Assert.Null(sm.ActiveRemotePeerId);
-        Assert.Equal(new PointInt(1917, 540), returnRightPos);
+        Assert.Equal(new PointInt(1907, 540), returnRightPos);
 
         // 左端離脱 -> ClientLeft の Right 辺へ進入
         Assert.True(sm.TryHandleLocalCursorMove(new PointInt(0, 270), HostMonitors, out var enterLeft));

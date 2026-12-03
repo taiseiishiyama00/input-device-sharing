@@ -28,7 +28,8 @@ public sealed class SessionRouterIntegrationTests
             capture,
             hostTopology,
             transport.HostSession,
-            new PeerLinkConfig(ClientId, ScreenEdge.Right));
+            new PeerLinkConfig(ClientId, ScreenEdge.Right),
+            reentryCooldown: TimeSpan.Zero);
         await using var clientRouter = new ClientSessionRouter(
             injector,
             clientTopology,
@@ -57,7 +58,7 @@ public sealed class SessionRouterIntegrationTests
 
         await WaitUntilAsync(() => clientRouter.IsReceivingFocus);
         Assert.Single(injector.GetAbsoluteMoves());
-        Assert.Equal(new PointInt(2, 540), injector.GetAbsoluteMoves()[0]);
+        Assert.Equal(new PointInt(12, 540), injector.GetAbsoluteMoves()[0]);
 
         // 2. マウス移動・ボタン・ホイール・キー入力を転送
         capture.SimulateMouseMove(x: 960, y: 540, deltaX: 100, deltaY: -40);
@@ -67,7 +68,7 @@ public sealed class SessionRouterIntegrationTests
 
         await WaitUntilAsync(() => injector.GetKeys().Count == 1);
 
-        Assert.Equal(new PointInt(102, 500), injector.GetAbsoluteMoves()[^1]);
+        Assert.Equal(new PointInt(112, 500), injector.GetAbsoluteMoves()[^1]);
         Assert.Equal([(MouseButton.Left, true)], injector.GetMouseButtons());
         Assert.Equal([(0, 120)], injector.GetMouseWheels());
         Assert.Equal([(0x41, 0x1E, KeyFlags.None)], injector.GetKeys());
@@ -81,7 +82,7 @@ public sealed class SessionRouterIntegrationTests
         Assert.True(injector.ReleaseAllPressedKeysCount >= 1);
         Assert.False(capture.IsSuppressingLocalInput);
         Assert.Null(hostRouter.ActiveRemotePeerId);
-        Assert.Equal(new PointInt(1917, 500), hostTopology.GetCursorPosition());
+        Assert.Equal(new PointInt(1907, 500), hostTopology.GetCursorPosition());
 
         // AudioGate が ON -> OFF の順で送出されていることを確認
         await WaitUntilAsync(() =>
@@ -108,7 +109,8 @@ public sealed class SessionRouterIntegrationTests
             capture,
             hostTopology,
             transport.HostSession,
-            new PeerLinkConfig(ClientId, ScreenEdge.Right));
+            new PeerLinkConfig(ClientId, ScreenEdge.Right),
+            reentryCooldown: TimeSpan.Zero);
         await using var clientRouter = new ClientSessionRouter(
             injector,
             clientTopology,
@@ -172,7 +174,8 @@ public sealed class SessionRouterIntegrationTests
             capture,
             hostTopology,
             transport.HostSession,
-            new PeerLinkConfig(ClientId, ScreenEdge.Right));
+            new PeerLinkConfig(ClientId, ScreenEdge.Right),
+            reentryCooldown: TimeSpan.Zero);
         await using var clientRouter = new ClientSessionRouter(
             injector,
             clientTopology,
@@ -212,7 +215,8 @@ public sealed class SessionRouterIntegrationTests
             capture,
             hostTopology,
             transport.HostSession,
-            new PeerLinkConfig(ClientId, ScreenEdge.Right));
+            new PeerLinkConfig(ClientId, ScreenEdge.Right),
+            reentryCooldown: TimeSpan.Zero);
         await using var clientRouter = new ClientSessionRouter(
             injector,
             clientTopology,
@@ -301,7 +305,8 @@ public sealed class SessionRouterIntegrationTests
             capture,
             hostTopology,
             transport.HostSession,
-            new PeerLinkConfig(ClientId, ScreenEdge.Right));
+            new PeerLinkConfig(ClientId, ScreenEdge.Right),
+            reentryCooldown: TimeSpan.Zero);
         await using var clientRouter = new ClientSessionRouter(
             injector,
             clientTopology,
@@ -321,10 +326,10 @@ public sealed class SessionRouterIntegrationTests
         Assert.Empty(injector.GetMouseButtons());
         Assert.Empty(injector.GetKeys());
         Assert.Equal(new PointInt(1280, 920), capture.LastAnchorPosition);
-        Assert.Equal(new PointInt(2, 540), injector.GetAbsoluteMoves()[0]);
+        Assert.Equal(new PointInt(12, 540), injector.GetAbsoluteMoves()[0]);
 
         // クライアント右モニターの上側デッドスペース (2000, 50) へ向かう移動 -> モニター内にクランプされる
-        capture.SimulateMouseMove(x: 1280, y: 920, deltaX: 1998, deltaY: -490);
+        capture.SimulateMouseMove(x: 1280, y: 920, deltaX: 1988, deltaY: -490);
         await WaitUntilAsync(() => injector.GetAbsoluteMoves().Count >= 2);
 
         var clampedMove = injector.GetAbsoluteMoves()[^1];
@@ -338,7 +343,7 @@ public sealed class SessionRouterIntegrationTests
         await WaitUntilAsync(() => hostRouter.CurrentState == RoutingState.LocalActive);
 
         var hostReturnPos = hostTopology.GetCursorPosition();
-        Assert.Equal(2557, hostReturnPos.X);
+        Assert.Equal(2547, hostReturnPos.X);
         Assert.InRange(hostReturnPos.Y, 200, 1639);
     }
 
