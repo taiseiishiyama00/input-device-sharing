@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -36,6 +37,7 @@ public sealed class SecureTcpSession : ITransportSession
     public PeerId LocalPeerId { get; }
     public PeerId RemotePeerId { get; }
     public uint SessionId { get; }
+    public IPAddress? RemoteAddress { get; }
 
     public bool IsConnected => Volatile.Read(ref _isConnected) != 0;
 
@@ -60,6 +62,10 @@ public sealed class SecureTcpSession : ITransportSession
         LocalPeerId = handshake.LocalPeerId;
         RemotePeerId = handshake.RemotePeerId;
         SessionId = handshake.SessionId;
+        var remoteAddress = (_tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address;
+        RemoteAddress = remoteAddress is { IsIPv4MappedToIPv6: true }
+            ? remoteAddress.MapToIPv4()
+            : remoteAddress;
 
         _udpMediaKey = handshake.KeyUdpMedia.ToArray();
 

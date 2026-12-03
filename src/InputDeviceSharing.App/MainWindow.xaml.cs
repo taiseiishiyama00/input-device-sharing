@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
+using InputDeviceSharing.Platform.Windows.Audio;
 using InputDeviceSharing.Platform.Windows.Display;
 using InputDeviceSharing.Protocol;
 
@@ -11,6 +12,7 @@ public partial class MainWindow : Window
 {
     private readonly M1SessionController _controller;
     private readonly DispatcherTimer _diagnosticsTimer;
+    private IReadOnlyList<AudioDeviceInfo> _currentAudioDevices = [];
 
     public MainWindow()
     {
@@ -22,6 +24,8 @@ public partial class MainWindow : Window
         LocalIpTextBox.Text = M1SessionController.GetLocalIPv4Summary();
         MonitorSummaryTextBlock.Text = $"モニター: {M1SessionController.GetMonitorSummary()}";
         DiagnosticsTextBlock.Text = _controller.GetDiagnosticsSnapshot();
+
+        RefreshAudioDeviceList();
 
         _diagnosticsTimer = new DispatcherTimer
         {
@@ -40,6 +44,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        RefreshAudioDeviceList();
         UpdateInputFieldStates(isRunning: _controller.IsRunning);
     }
 
@@ -51,6 +56,31 @@ public partial class MainWindow : Window
         }
 
         _controller.ClipboardSyncEnabled = ClipboardSyncCheckBox.IsChecked == true;
+    }
+
+    private void OnAudioCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        UpdateInputFieldStates(isRunning: _controller.IsRunning);
+    }
+
+    private void OnRefreshAudioDevicesClicked(object sender, RoutedEventArgs e)
+    {
+        RefreshAudioDeviceList();
+    }
+
+    private void OnAudioModeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        _controller.AudioRoutingMode = GetSelectedAudioRoutingMode();
     }
 
     private async void OnStartClicked(object sender, RoutedEventArgs e)
@@ -79,17 +109,35 @@ public partial class MainWindow : Window
         ScreenEdge exitEdge = GetSelectedEdge();
         SoftwareCursorMode cursorMode = GetSelectedSoftwareCursorMode();
         bool enableClipboard = ClipboardSyncCheckBox.IsChecked == true;
+        bool enableAudio = AudioSharingCheckBox.IsChecked == true;
+        string? selectedAudioDeviceId = GetSelectedAudioDeviceId();
+        AudioRoutingMode audioMode = GetSelectedAudioRoutingMode();
+
         UpdateInputFieldStates(isRunning: true);
 
         try
         {
             if (isHost)
             {
-                await _controller.StartHostAsync(remoteHost, port, psk, exitEdge, enableClipboard);
+                await _controller.StartHostAsync(
+                    remoteHost,
+                    port,
+                    psk,
+                    exitEdge,
+                    enableClipboard,
+                    enableAudio,
+                    selectedAudioDeviceId,
+                    audioMode);
             }
             else
             {
-                await _controller.StartClientAsync(port, psk, cursorMode, enableClipboard);
+                await _controller.StartClientAsync(
+                    port,
+                    psk,
+                    cursorMode,
+                    enableClipboard,
+                    enableAudio,
+                    selectedAudioDeviceId);
             }
         }
         catch (OperationCanceledException)
@@ -130,6 +178,78 @@ public partial class MainWindow : Window
         _ = Dispatcher.InvokeAsync(() => StatusTextBlock.Text = status);
     }
 
+    private void RefreshAudioDeviceList()
+    {
+        bool isHost = HostModeRadio.IsChecked == true;
+        AudioDeviceLabel.Text = isHost ? "送信マイク (親 PC)" : "仮想マイク出力先 (子 PC)";
+
+        _currentAudioDevices = isHost
+            ? M1SessionController.GetCaptureDevices()
+            : M1SessionController.GetRenderDevices();
+
+        AudioDeviceComboBox.Items.Clear();
+
+        if (_currentAudioDevices.Count == 0)
+        {
+            AudioDeviceComboBox.Items.Add(new ComboBoxItem { Content = "（利用可能なデバイスなし）", Tag = string.Empty });
+            AudioDeviceComboBox.SelectedIndex = 0;
+            AudioHintTextBlock.Text = isHost
+                ? "マイクが検出されませんでした（接続後も入力共有は利用できます）。"
+                : "再生デバイスが検出されませんでした（子 PC では VB-Cable 等の導入を推奨）。";
+            return;
+        }
+
+        int preferredIndex = 0;
+        for (int i = 0; i < _currentAudioDevices.Count; i++)
+        {
+            var dev = _currentAudioDevices[i];
+            string suffix = dev.IsLikelyVirtualCable
+                ? " [仮想ケーブル推奨]"
+                : dev.IsDefault
+                    ? " [既定]"
+                    : string.Empty;
+
+            AudioDeviceComboBox.Items.Add(new ComboBoxItem
+            {
+                Content = dev.FriendlyName + suffix,
+                Tag = dev.DeviceId,
+            });
+
+            if (!isHost && dev.IsLikelyVirtualCable)
+            {
+                preferredIndex = i;
+            }
+            else if (isHost && dev.IsDefault)
+            {
+                preferredIndex = i;
+            }
+        }
+
+        AudioDeviceComboBox.SelectedIndex = preferredIndex;
+
+        if (!isHost)
+        {
+            bool hasVirtualCable = _currentAudioDevices.Any(d => d.IsLikelyVirtualCable);
+            AudioHintTextBlock.Text = hasVirtualCable
+                ? "VB-Cable 等の仮想ケーブルを自動選択しました。音声入力アプリの入力デバイスに「CABLE Output」を指定してください。"
+                : "VB-Cable (CABLE Input) が見つかりません。子 PC でマイクとして使うには VB-Cable を導入し、出力先に選択してください。";
+        }
+        else
+        {
+            AudioHintTextBlock.Text = "マイク出力先（追従／親固定／子固定）は接続中もリアルタイムに切り替えられます。";
+        }
+    }
+
+    private string? GetSelectedAudioDeviceId()
+    {
+        if (AudioDeviceComboBox.SelectedItem is ComboBoxItem { Tag: string id } && !string.IsNullOrWhiteSpace(id))
+        {
+            return id;
+        }
+
+        return null;
+    }
+
     private ScreenEdge GetSelectedEdge()
     {
         if (EdgeComboBox.SelectedItem is ComboBoxItem { Tag: string tag } &&
@@ -152,9 +272,21 @@ public partial class MainWindow : Window
         return SoftwareCursorMode.Auto;
     }
 
+    private AudioRoutingMode GetSelectedAudioRoutingMode()
+    {
+        if (AudioModeComboBox.SelectedItem is ComboBoxItem { Tag: string tag } &&
+            Enum.TryParse<AudioRoutingMode>(tag, out var parsed))
+        {
+            return parsed;
+        }
+
+        return AudioRoutingMode.FollowCursor;
+    }
+
     private void UpdateInputFieldStates(bool isRunning)
     {
         bool isHost = HostModeRadio.IsChecked == true;
+        bool audioEnabled = AudioSharingCheckBox.IsChecked == true;
 
         HostModeRadio.IsEnabled = !isRunning;
         ClientModeRadio.IsEnabled = !isRunning;
@@ -163,6 +295,12 @@ public partial class MainWindow : Window
         SoftwareCursorComboBox.IsEnabled = !isRunning && !isHost;
         PortTextBox.IsEnabled = !isRunning;
         PskPasswordBox.IsEnabled = !isRunning;
+
+        AudioSharingCheckBox.IsEnabled = !isRunning;
+        AudioDeviceComboBox.IsEnabled = !isRunning && audioEnabled;
+        RefreshAudioButton.IsEnabled = !isRunning;
+        // マイクピン留めモードは Host 接続中もライブ切替可能
+        AudioModeComboBox.IsEnabled = isHost && audioEnabled;
 
         StartButton.IsEnabled = !isRunning;
         StopButton.IsEnabled = isRunning;

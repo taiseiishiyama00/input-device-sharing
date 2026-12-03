@@ -1,13 +1,16 @@
 <Window x:Class="InputDeviceSharing.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Input Device Sharing (M2 入力・クリップボード共有)"
-        Width="540"
-        Height="545"
+        Title="Input Device Sharing (M3 入力・クリップボード・マイク共有)"
+        Width="560"
+        Height="660"
         ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen">
     <Grid Margin="18">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -21,25 +24,25 @@
         </Grid.RowDefinitions>
 
         <TextBlock Grid.Row="0"
-                   Text="Input Device Sharing — M2 入力＆クリップボード共有"
-                   FontSize="18"
+                   Text="Input Device Sharing — M3 入力・クリップボード・マイク共有"
+                   FontSize="17"
                    FontWeight="SemiBold"
-                   Margin="0,0,0,12" />
+                   Margin="0,0,0,10" />
 
-        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,12">
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
             <RadioButton x:Name="HostModeRadio"
-                         Content="親 PC（操作する側 / Host）"
+                         Content="親 PC（操作・マイク送信側 / Host）"
                          IsChecked="True"
                          Margin="0,0,16,0"
                          Checked="OnModeChanged" />
             <RadioButton x:Name="ClientModeRadio"
-                         Content="子 PC（操作される側 / Client）"
+                         Content="子 PC（操作・仮想マイク受信側 / Client）"
                          Checked="OnModeChanged" />
         </StackPanel>
 
-        <Grid Grid.Row="2" Margin="0,0,0,10">
+        <Grid Grid.Row="2" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="135" />
+                <ColumnDefinition Width="140" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="この PC の IP" VerticalAlignment="Center" />
@@ -50,11 +53,11 @@
                      Padding="6,4" />
         </Grid>
 
-        <Grid Grid.Row="3" Margin="0,0,0,10">
+        <Grid Grid.Row="3" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="135" />
+                <ColumnDefinition Width="140" />
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="65" />
+                <ColumnDefinition Width="60" />
                 <ColumnDefinition Width="75" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="接続先 IP" VerticalAlignment="Center" />
@@ -70,9 +73,9 @@
                      Padding="6,4" />
         </Grid>
 
-        <Grid Grid.Row="4" Margin="0,0,0,10">
+        <Grid Grid.Row="4" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="135" />
+                <ColumnDefinition Width="140" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="事前共有鍵 (PSK)" VerticalAlignment="Center" />
@@ -81,9 +84,9 @@
                          Padding="6,4" />
         </Grid>
 
-        <Grid Grid.Row="5" Margin="0,0,0,10">
+        <Grid Grid.Row="5" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="135" />
+                <ColumnDefinition Width="140" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="子 PC の配置辺" VerticalAlignment="Center" />
@@ -98,9 +101,9 @@
             </ComboBox>
         </Grid>
 
-        <Grid Grid.Row="6" Margin="0,0,0,10">
+        <Grid Grid.Row="6" Margin="0,0,0,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="135" />
+                <ColumnDefinition Width="140" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="子 PC カーソル描画" VerticalAlignment="Center" />
@@ -118,17 +121,62 @@
                   Grid.Row="7"
                   Content="クリップボード双方向共有を有効化（テキスト・画像・ファイルコピー／上限 100 MB）"
                   IsChecked="True"
-                  Margin="0,0,0,12"
+                  Margin="0,2,0,6"
                   Checked="OnClipboardSyncCheckChanged"
                   Unchecked="OnClipboardSyncCheckChanged" />
 
-        <Border Grid.Row="8"
+        <CheckBox x:Name="AudioSharingCheckBox"
+                  Grid.Row="8"
+                  Content="カーソル連動マイク共有を有効化（UDP 暗号化 / 48kHz PCM）"
+                  IsChecked="True"
+                  Margin="0,0,0,8"
+                  Checked="OnAudioCheckChanged"
+                  Unchecked="OnAudioCheckChanged" />
+
+        <Grid Grid.Row="9" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="140" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="AudioDeviceLabel"
+                       Text="送信マイク (親 PC)"
+                       VerticalAlignment="Center" />
+            <ComboBox x:Name="AudioDeviceComboBox"
+                      Grid.Column="1"
+                      Padding="6,4"
+                      Margin="0,0,8,0" />
+            <Button x:Name="RefreshAudioButton"
+                    Grid.Column="2"
+                    Content="再読込"
+                    Padding="8,4"
+                    Click="OnRefreshAudioDevicesClicked" />
+        </Grid>
+
+        <Grid Grid.Row="10" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="140" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="マイク出力先 (ピン留め)" VerticalAlignment="Center" />
+            <ComboBox x:Name="AudioModeComboBox"
+                      Grid.Column="1"
+                      Padding="6,4"
+                      SelectedIndex="0"
+                      SelectionChanged="OnAudioModeSelectionChanged">
+                <ComboBoxItem Content="カーソルに追従（子 PC 操作中のみ送信）" Tag="FollowCursor" />
+                <ComboBoxItem Content="親 PC に固定（子 PC へ常に無音 / ミュート）" Tag="PinToHost" />
+                <ComboBoxItem Content="子 PC に固定（カーソル位置に関わらず常時送信）" Tag="PinToClient" />
+            </ComboBox>
+        </Grid>
+
+        <Border Grid.Row="11"
                 BorderBrush="#D0D7DE"
                 BorderThickness="1"
                 CornerRadius="6"
                 Padding="12"
                 Background="#FAFBFC"
-                Margin="0,0,0,14">
+                Margin="0,0,0,12">
             <StackPanel>
                 <TextBlock Text="ステータス" FontWeight="SemiBold" Margin="0,0,0,4" />
                 <TextBlock x:Name="StatusTextBlock"
@@ -145,7 +193,12 @@
                            Foreground="#57606A"
                            FontSize="11.5"
                            TextWrapping="Wrap"
-                           Margin="0,0,0,8" />
+                           Margin="0,0,0,6" />
+                <TextBlock x:Name="AudioHintTextBlock"
+                           Foreground="#57606A"
+                           FontSize="11.5"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,6" />
                 <TextBlock Text="安全機能: 緊急復帰ホットキーは常に Ctrl + Alt + Home でローカル操作に戻ります。"
                            Foreground="#57606A"
                            FontSize="11.5"
@@ -153,7 +206,7 @@
             </StackPanel>
         </Border>
 
-        <StackPanel Grid.Row="9" Orientation="Horizontal" HorizontalAlignment="Right">
+        <StackPanel Grid.Row="12" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="StartButton"
                     Content="開始"
                     Width="100"

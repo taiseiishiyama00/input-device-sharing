@@ -32,6 +32,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private Task? _sendLoopTask;
     private Task? _receiveLoopTask;
+    private readonly bool _emitAudioGateMessages;
     private RoutingState _publishedState;
     private PeerId? _publishedActivePeerId;
     private DateTimeOffset _reentryBlockedUntilUtc = DateTimeOffset.MinValue;
@@ -46,7 +47,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
         PeerLinkConfig peerLink,
         TimeSpan? reentryCooldown = null,
         TimeProvider? timeProvider = null,
-        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null,
+        bool emitAudioGateMessages = true)
         : this(
             capture,
             displayTopology,
@@ -54,7 +56,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
             new RoutingStateMachine(peerLink),
             reentryCooldown,
             timeProvider,
-            additionalMessageHandler)
+            additionalMessageHandler,
+            emitAudioGateMessages)
     {
     }
 
@@ -65,7 +68,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
         IReadOnlyList<PeerLinkConfig> peerLinks,
         TimeSpan? reentryCooldown = null,
         TimeProvider? timeProvider = null,
-        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null,
+        bool emitAudioGateMessages = true)
         : this(
             capture,
             displayTopology,
@@ -73,7 +77,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
             new RoutingStateMachine(peerLinks),
             reentryCooldown,
             timeProvider,
-            additionalMessageHandler)
+            additionalMessageHandler,
+            emitAudioGateMessages)
     {
     }
 
@@ -84,7 +89,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
         RoutingStateMachine stateMachine,
         TimeSpan? reentryCooldown = null,
         TimeProvider? timeProvider = null,
-        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null,
+        bool emitAudioGateMessages = true)
     {
         _capture = capture ?? throw new ArgumentNullException(nameof(capture));
         _displayTopology = displayTopology ?? throw new ArgumentNullException(nameof(displayTopology));
@@ -93,6 +99,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
         _reentryCooldown = reentryCooldown ?? DefaultReentryCooldown;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _additionalMessageHandler = additionalMessageHandler;
+        _emitAudioGateMessages = emitAudioGateMessages;
         _publishedState = _stateMachine.State;
         _publishedActivePeerId = _stateMachine.ActiveRemotePeerId;
     }
@@ -278,7 +285,10 @@ public sealed class HostSessionRouter : IAsyncDisposable
             _capture.SetSuppressLocalInput(true, anchor);
 
             _outgoingChannel.Writer.TryWrite(enterMessage);
-            _outgoingChannel.Writer.TryWrite(new AudioGateMessage(enterMessage.TargetPeerId, true));
+            if (_emitAudioGateMessages)
+            {
+                _outgoingChannel.Writer.TryWrite(new AudioGateMessage(enterMessage.TargetPeerId, true));
+            }
             PublishStateAndNotify(newState, newPeer);
         }
         catch (Exception)
@@ -359,7 +369,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
 
         // ベストエフォートでキー全解放と音声ゲート解除を送出する。
         _outgoingChannel.Writer.TryWrite(new ReleaseAllKeysMessage());
-        if (previousPeer is { } peerId)
+        if (_emitAudioGateMessages && previousPeer is { } peerId)
         {
             _outgoingChannel.Writer.TryWrite(new AudioGateMessage(peerId, false));
         }
@@ -471,7 +481,10 @@ public sealed class HostSessionRouter : IAsyncDisposable
 
         _capture.SetSuppressLocalInput(false);
         _displayTopology.SetCursorPosition(returnCursorPosition);
-        _outgoingChannel.Writer.TryWrite(new AudioGateMessage(focusReturn.SourcePeerId, false));
+        if (_emitAudioGateMessages)
+        {
+            _outgoingChannel.Writer.TryWrite(new AudioGateMessage(focusReturn.SourcePeerId, false));
+        }
         PublishStateAndNotify(newState, newPeer);
     }
 
