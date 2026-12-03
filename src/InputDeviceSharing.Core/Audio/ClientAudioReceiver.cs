@@ -250,49 +250,34 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
         var playoutBuffer = new byte[_jitterBuffer.FrameBytes];
         using var timer = new PeriodicTimer(_playoutInterval);
 
+        long playoutOriginTicks = Stopwatch.GetTimestamp();
+        long emittedTickIndex = 0;
+
         try
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                bool shouldPlayout;
-                lock (_sync)
+                // Windows 標準タイマー解像度 (15.625ms) 等で PeriodicTimer(10ms) の発火間隔が伸びても、
+                // Stopwatch 経過時間から本来出力すべきフレーム数を正確に算出し、64Hz 頭切れ・バッファ溢れを防ぐ。
+                TimeSpan elapsed = Stopwatch.GetElapsedTime(playoutOriginTicks);
+                long targetTickIndex = Math.Max(1, (long)(elapsed.Ticks / _playoutInterval.Ticks));
+                long due = targetTickIndex - emittedTickIndex;
+
+                if (due <= 0)
                 {
-                    if (_isGateActive && _lastPacketTimestampTicks != 0)
-                    {
-                        if (Stopwatch.GetElapsedTime(_lastPacketTimestampTicks) <= _inactivitySilenceTimeout)
-                        {
-                            shouldPlayout = true;
-                        }
-                        else
-                        {
-                            shouldPlayout = false;
-                            _lastPacketTimestampTicks = 0;
-                            _jitterBuffer.Reset();
-                        }
-                    }
-                    else
-                    {
-                        shouldPlayout = false;
-                    }
+                    due = 1;
+                }
+                else if (due > 6)
+                {
+                    // スリープ復帰等で大幅に経過した場合は現在時刻へ追いつかせ、古いバースト出力を避ける
+                    emittedTickIndex = targetTickIndex - 1;
+                    due = 1;
                 }
 
-                if (shouldPlayout)
+                for (long i = 0; i < due; i++)
                 {
-                    var result = _jitterBuffer.PopNextFrame(playoutBuffer);
-                    if (result == AudioPopResult.PrimingSilence)
-                    {
-                        _mediaSink.WriteSilence(1);
-                        Interlocked.Increment(ref _silenceFramesCount);
-                    }
-                    else
-                    {
-                        _mediaSink.WriteFrame(playoutBuffer);
-                    }
-                }
-                else
-                {
-                    _mediaSink.WriteSilence(1);
-                    Interlocked.Increment(ref _silenceFramesCount);
+                    emittedTickIndex++;
+                    EmitSinglePlayoutTick(playoutBuffer);
                 }
             }
         }
@@ -301,6 +286,50 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
         }
         catch (Exception)
         {
+        }
+    }
+
+    private void EmitSinglePlayoutTick(byte[] playoutBuffer)
+    {
+        bool shouldPlayout;
+        lock (_sync)
+        {
+            if (_isGateActive && _lastPacketTimestampTicks != 0)
+            {
+                if (Stopwatch.GetElapsedTime(_lastPacketTimestampTicks) <= _inactivitySilenceTimeout)
+                {
+                    shouldPlayout = true;
+                }
+                else
+                {
+                    shouldPlayout = false;
+                    _lastPacketTimestampTicks = 0;
+                    _jitterBuffer.Reset();
+                }
+            }
+            else
+            {
+                shouldPlayout = false;
+            }
+        }
+
+        if (shouldPlayout)
+        {
+            var result = _jitterBuffer.PopNextFrame(playoutBuffer);
+            if (result == AudioPopResult.PrimingSilence)
+            {
+                _mediaSink.WriteSilence(1);
+                Interlocked.Increment(ref _silenceFramesCount);
+            }
+            else
+            {
+                _mediaSink.WriteFrame(playoutBuffer);
+            }
+        }
+        else
+        {
+            _mediaSink.WriteSilence(1);
+            Interlocked.Increment(ref _silenceFramesCount);
         }
     }
 

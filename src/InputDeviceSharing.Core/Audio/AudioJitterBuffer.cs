@@ -32,8 +32,8 @@ public sealed class AudioJitterBuffer
 
     public AudioJitterBuffer(
         int frameBytes = ProtocolConstants.DefaultAudioFrameBytes,
-        int targetBufferFrames = 2,
-        int maxBufferFrames = 12)
+        int targetBufferFrames = 4,
+        int maxBufferFrames = 16)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(targetBufferFrames);
