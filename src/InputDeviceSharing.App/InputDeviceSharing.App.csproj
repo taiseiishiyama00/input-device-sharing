@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\InputDeviceSharing.Core\InputDeviceSharing.Core.csproj" />
+    <ProjectReference Include="..\InputDeviceSharing.Transport\InputDeviceSharing.Transport.csproj" />
+    <ProjectReference Include="..\InputDeviceSharing.Protocol\InputDeviceSharing.Protocol.csproj" />
+    <ProjectReference Include="..\InputDeviceSharing.Platform.Windows\InputDeviceSharing.Platform.Windows.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+</Project>

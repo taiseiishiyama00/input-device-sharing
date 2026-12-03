@@ -1,0 +1,23 @@
+# .NET / Visual Studio / Rider / VS Code
+bin/
+obj/
+out/
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.nupkg
+*.snupkg
+TestResults/
+coverage*/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local secrets / runtime configs
+*.local.json
+config.local.json
