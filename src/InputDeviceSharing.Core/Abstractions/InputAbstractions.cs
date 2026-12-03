@@ -1,3 +1,5 @@
+using InputDeviceSharing.Protocol;
+
 namespace InputDeviceSharing.Core.Abstractions;
 
 public readonly record struct PointInt(int X, int Y);
@@ -6,23 +8,6 @@ public readonly record struct MonitorRect(int Left, int Top, int Right, int Bott
 {
     public int Width => Right - Left;
     public int Height => Bottom - Top;
-}
-
-public enum MouseButton : byte
-{
-    Left = 0,
-    Right = 1,
-    Middle = 2,
-    XButton1 = 3,
-    XButton2 = 4,
-}
-
-[Flags]
-public enum KeyFlags : ushort
-{
-    None = 0,
-    Extended = 1 << 0,
-    KeyUp = 1 << 1,
 }
 
 public readonly record struct MouseMoveEvent(int X, int Y, int DeltaX, int DeltaY);
@@ -40,7 +25,7 @@ public interface IInputCapture : IDisposable
 
     void Start();
     void Stop();
-    void SetSuppressLocalInput(bool suppress);
+    void SetSuppressLocalInput(bool suppress, PointInt? anchorPosition = null);
 }
 
 public interface IInputInjector

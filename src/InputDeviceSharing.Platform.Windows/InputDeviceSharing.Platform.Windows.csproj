@@ -3,12 +3,14 @@
   <ItemGroup>
     <ProjectReference Include="..\InputDeviceSharing.Core\InputDeviceSharing.Core.csproj" />
     <ProjectReference Include="..\InputDeviceSharing.Protocol\InputDeviceSharing.Protocol.csproj" />
+    <InternalsVisibleTo Include="InputDeviceSharing.Platform.Windows.Tests" />
   </ItemGroup>
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
 </Project>

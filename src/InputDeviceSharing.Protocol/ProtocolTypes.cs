@@ -39,6 +39,23 @@ public enum ScreenEdge : byte
     Bottom = 3,
 }
 
+public enum MouseButton : byte
+{
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    XButton1 = 3,
+    XButton2 = 4,
+}
+
+[Flags]
+public enum KeyFlags : ushort
+{
+    None = 0,
+    Extended = 1 << 0,
+    KeyUp = 1 << 1,
+}
+
 public enum MediaKind : byte
 {
     Audio = 1,
