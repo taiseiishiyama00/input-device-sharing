@@ -33,6 +33,20 @@ public static class WasapiAudioDeviceEnumerator
     }
 
     /// <summary>
+    /// デバイス表示名が VB-Cable (CABLE Input / VB-Audio) であるかを厳密に判定する。
+    /// </summary>
+    public static bool IsVbCableDeviceName(string friendlyName)
+    {
+        if (string.IsNullOrWhiteSpace(friendlyName))
+        {
+            return false;
+        }
+
+        return friendlyName.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase)
+            || friendlyName.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// デバイス表示名から VB-Cable / VoiceMeeter 等の仮想オーディオデバイスらしさを判定する。
     /// </summary>
     public static bool IsVirtualCableDeviceName(string friendlyName)
