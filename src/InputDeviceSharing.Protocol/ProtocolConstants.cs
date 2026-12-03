@@ -20,4 +20,6 @@ public static class ProtocolConstants
         DefaultAudioFrameSamples * DefaultAudioChannels * (DefaultAudioBitsPerSample / 8);
 
     public const int DefaultMaxClipboardBytes = 16 * 1024 * 1024;
+    public const long DefaultMaxClipboardFileTotalBytes = 100L * 1024 * 1024;
+    public const int DefaultClipboardChunkSize = 64 * 1024;
 }

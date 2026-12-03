@@ -48,3 +48,58 @@ public sealed record ReleaseAllKeysMessage()
 
 public sealed record AudioGateMessage(PeerId TargetPeerId, bool IsActive)
     : ProtocolMessage(MessageType.AudioGate);
+
+/// <summary>
+/// クリップボードでコピーされたファイルまたはディレクトリのメタデータ。
+/// RelativePath は '/' 区切りの正規化相対パス（例: "report.pdf", "docs/sub/a.txt"）。
+/// </summary>
+public sealed record ClipboardFileEntryDescriptor(
+    string RelativePath,
+    long SizeBytes,
+    bool IsDirectory);
+
+/// <summary>
+/// 単発のクリップボード更新メッセージ（UTF-8 テキストまたは PNG 画像）。
+/// </summary>
+public sealed record ClipboardUpdateMessage(
+    ClipboardPayloadKind Kind,
+    string Sha256Hex,
+    ReadOnlyMemory<byte> Payload)
+    : ProtocolMessage(MessageType.ClipboardUpdate);
+
+/// <summary>
+/// チャンク分割クリップボード転送（主にファイル・フォルダコピー）の開始通知。
+/// </summary>
+public sealed record ClipboardTransferStartMessage(
+    Guid TransferId,
+    ClipboardPayloadKind Kind,
+    string OverallSha256Hex,
+    long TotalBytes,
+    IReadOnlyList<ClipboardFileEntryDescriptor> Entries)
+    : ProtocolMessage(MessageType.ClipboardTransferStart);
+
+/// <summary>
+/// チャンク分割クリップボード転送の 1 チャンク（既定 64 KiB）。
+/// </summary>
+public sealed record ClipboardTransferChunkMessage(
+    Guid TransferId,
+    int EntryIndex,
+    long Offset,
+    ReadOnlyMemory<byte> Data)
+    : ProtocolMessage(MessageType.ClipboardTransferChunk);
+
+/// <summary>
+/// チャンク分割クリップボード転送の完了通知。受信側で総バイト数と SHA-256 を検証して適用する。
+/// </summary>
+public sealed record ClipboardTransferCompleteMessage(
+    Guid TransferId,
+    string OverallSha256Hex)
+    : ProtocolMessage(MessageType.ClipboardTransferComplete);
+
+/// <summary>
+/// 進行中のチャンク分割クリップボード転送の中断通知。
+/// </summary>
+public sealed record ClipboardTransferCancelMessage(
+    Guid TransferId,
+    string Reason)
+    : ProtocolMessage(MessageType.ClipboardTransferCancel);

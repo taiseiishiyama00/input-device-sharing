@@ -6,19 +6,23 @@ public enum ClipboardContentKind : byte
 {
     Text = 1,
     PngImage = 2,
+    FileDropList = 3,
 }
 
 public sealed record ClipboardPayload(
     ClipboardContentKind Kind,
     ReadOnlyMemory<byte> Data,
-    string Sha256Hex);
+    string Sha256Hex,
+    IReadOnlyList<string>? FilePaths = null);
 
 public interface IClipboardProvider : IDisposable
 {
     event Action<ClipboardPayload>? ClipboardChanged;
 
-    Task<ClipboardPayload?> GetContentAsync(CancellationToken cancellationToken);
-    Task SetContentAsync(ClipboardPayload payload, CancellationToken cancellationToken);
+    void Start();
+    void Stop();
+    Task<ClipboardPayload?> GetContentAsync(CancellationToken cancellationToken = default);
+    Task SetContentAsync(ClipboardPayload payload, CancellationToken cancellationToken = default);
 }
 
 public readonly record struct MediaFormat(

@@ -29,6 +29,10 @@ public enum MessageType : byte
     ReleaseAllKeys = 0x34,
     AudioGate = 0x40,
     ClipboardUpdate = 0x50,
+    ClipboardTransferStart = 0x51,
+    ClipboardTransferChunk = 0x52,
+    ClipboardTransferComplete = 0x53,
+    ClipboardTransferCancel = 0x54,
 }
 
 public enum ScreenEdge : byte
@@ -75,6 +79,13 @@ public enum AudioRoutingMode : byte
     FollowCursor = 0,
     PinToHost = 1,
     PinToClient = 2,
+}
+
+public enum ClipboardPayloadKind : byte
+{
+    Text = 1,
+    PngImage = 2,
+    FileDropList = 3,
 }
 
 /// <summary>

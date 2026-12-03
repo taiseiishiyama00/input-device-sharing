@@ -1,8 +1,9 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using InputDeviceSharing.Core.Abstractions;
+using InputDeviceSharing.Core.Clipboard;
 using InputDeviceSharing.Core.Routing;
+using InputDeviceSharing.Platform.Windows.Clipboard;
 using InputDeviceSharing.Platform.Windows.Display;
 using InputDeviceSharing.Platform.Windows.Input;
 using InputDeviceSharing.Protocol;
@@ -11,8 +12,8 @@ using InputDeviceSharing.Transport;
 namespace InputDeviceSharing.App;
 
 /// <summary>
-/// M1 検証用の薄いセッション結合コントローラ。
-/// 状態遷移・通信・フックのロジックはすべて Core / Transport / Platform.Windows に委譲する。
+/// M1/M2 検証用の薄いセッション結合コントローラ。
+/// 状態遷移・通信・フック・クリップボード同期のロジックはすべて Core / Transport / Platform.Windows に委譲する。
 /// </summary>
 public sealed class M1SessionController : IAsyncDisposable
 {
@@ -24,13 +25,29 @@ public sealed class M1SessionController : IAsyncDisposable
     private Win32InputHook? _inputHook;
     private Win32InputInjector? _inputInjector;
     private SoftwareCursorOverlay? _softwareCursor;
+    private Win32ClipboardProvider? _clipboardProvider;
+    private ClipboardSyncService? _clipboardSync;
     private HostSessionRouter? _hostRouter;
     private ClientSessionRouter? _clientRouter;
 
     private long _lastCursorPacked;
     private int _hasLastCursor;
+    private bool _clipboardSyncEnabled = true;
 
     public bool IsRunning => Volatile.Read(ref _sessionCts) is not null;
+
+    public bool ClipboardSyncEnabled
+    {
+        get => Volatile.Read(ref _clipboardSyncEnabled);
+        set
+        {
+            Volatile.Write(ref _clipboardSyncEnabled, value);
+            if (_clipboardSync is { } sync)
+            {
+                sync.IsEnabled = value;
+            }
+        }
+    }
 
     public event Action<string>? StatusChanged;
 
@@ -74,9 +91,13 @@ public sealed class M1SessionController : IAsyncDisposable
 
     public string GetDiagnosticsSnapshot()
     {
+        string clipText = _clipboardSync is { } sync
+            ? $" | クリップボード: 送信 {sync.SentCount} / 受信 {sync.ReceivedCount} ({sync.LastActivitySummary})"
+            : string.Empty;
+
         if (_hostRouter is { } host)
         {
-            return $"モード: Host | 状態: {host.CurrentState} | 転送移動数: {host.ForwardedEventCount}";
+            return $"モード: Host | 状態: {host.CurrentState} | 転送移動数: {host.ForwardedEventCount}{clipText}";
         }
 
         if (_clientRouter is { } client)
@@ -87,7 +108,7 @@ public sealed class M1SessionController : IAsyncDisposable
             long moves = _inputInjector?.InjectedMouseMoveCount ?? 0;
             long failed = _inputInjector?.FailedSendInputCount ?? 0;
             bool softOn = _softwareCursor?.IsActiveForCurrentEnvironment ?? false;
-            return $"モード: Client | 受信中: {(client.IsReceivingFocus ? "はい" : "いいえ")} | 座標: {cursorText} | 注入: {moves} (失敗: {failed}) | 仮想カーソル: {(softOn ? "ON" : "OFF")}";
+            return $"モード: Client | 受信中: {(client.IsReceivingFocus ? "はい" : "いいえ")} | 座標: {cursorText} | 注入: {moves} (失敗: {failed}) | 仮想カーソル: {(softOn ? "ON" : "OFF")}{clipText}";
         }
 
         bool isRdp = SoftwareCursorOverlay.IsRemoteSession();
@@ -99,6 +120,7 @@ public sealed class M1SessionController : IAsyncDisposable
         int port,
         string preSharedKey,
         ScreenEdge exitEdge,
+        bool enableClipboardSync,
         CancellationToken cancellationToken = default)
     {
         await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -106,6 +128,7 @@ public sealed class M1SessionController : IAsyncDisposable
         {
             await StopCoreAsync().ConfigureAwait(false);
 
+            Volatile.Write(ref _clipboardSyncEnabled, enableClipboardSync);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             Volatile.Write(ref _sessionCts, cts);
 
@@ -122,8 +145,19 @@ public sealed class M1SessionController : IAsyncDisposable
 
             var hook = new Win32InputHook();
             var topology = new Win32DisplayTopologyProvider();
+            var clipboardProvider = new Win32ClipboardProvider();
+            var clipboardSync = new ClipboardSyncService(clipboardProvider, session)
+            {
+                IsEnabled = enableClipboardSync,
+            };
+
             var link = new PeerLinkConfig(session.RemotePeerId, exitEdge);
-            var router = new HostSessionRouter(hook, topology, session, link);
+            var router = new HostSessionRouter(
+                hook,
+                topology,
+                session,
+                link,
+                additionalMessageHandler: clipboardSync.HandleIncomingMessageAsync);
 
             router.StateChanged += (state, peer) =>
             {
@@ -140,8 +174,11 @@ public sealed class M1SessionController : IAsyncDisposable
 
             _session = session;
             _inputHook = hook;
+            _clipboardProvider = clipboardProvider;
+            _clipboardSync = clipboardSync;
             _hostRouter = router;
 
+            clipboardSync.Start();
             await router.StartAsync(cts.Token).ConfigureAwait(false);
             NotifyStatus($"接続完了（ローカル操作中 / 相手: {session.RemotePeerId} / 境界: {exitEdge}）");
         }
@@ -160,6 +197,7 @@ public sealed class M1SessionController : IAsyncDisposable
         int port,
         string preSharedKey,
         SoftwareCursorMode softwareCursorMode,
+        bool enableClipboardSync,
         CancellationToken cancellationToken = default)
     {
         await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -167,6 +205,7 @@ public sealed class M1SessionController : IAsyncDisposable
         {
             await StopCoreAsync().ConfigureAwait(false);
 
+            Volatile.Write(ref _clipboardSyncEnabled, enableClipboardSync);
             var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             Volatile.Write(ref _sessionCts, cts);
 
@@ -180,7 +219,17 @@ public sealed class M1SessionController : IAsyncDisposable
             var injector = new Win32InputInjector();
             var topology = new Win32DisplayTopologyProvider();
             var overlay = new SoftwareCursorOverlay(softwareCursorMode);
-            var router = new ClientSessionRouter(injector, topology, session);
+            var clipboardProvider = new Win32ClipboardProvider();
+            var clipboardSync = new ClipboardSyncService(clipboardProvider, session)
+            {
+                IsEnabled = enableClipboardSync,
+            };
+
+            var router = new ClientSessionRouter(
+                injector,
+                topology,
+                session,
+                additionalMessageHandler: clipboardSync.HandleIncomingMessageAsync);
 
             router.RemoteCursorMoved += pos =>
             {
@@ -210,8 +259,11 @@ public sealed class M1SessionController : IAsyncDisposable
             _session = session;
             _inputInjector = injector;
             _softwareCursor = overlay;
+            _clipboardProvider = clipboardProvider;
+            _clipboardSync = clipboardSync;
             _clientRouter = router;
 
+            clipboardSync.Start();
             await router.StartAsync(cts.Token).ConfigureAwait(false);
             NotifyStatus($"接続完了・待機（親 PC: {session.RemotePeerId}）");
         }
@@ -309,6 +361,18 @@ public sealed class M1SessionController : IAsyncDisposable
         {
             await _clientRouter.DisposeAsync().ConfigureAwait(false);
             _clientRouter = null;
+        }
+
+        if (_clipboardSync is not null)
+        {
+            await _clipboardSync.DisposeAsync().ConfigureAwait(false);
+            _clipboardSync = null;
+        }
+
+        if (_clipboardProvider is not null)
+        {
+            _clipboardProvider.Dispose();
+            _clipboardProvider = null;
         }
 
         if (_softwareCursor is not null)

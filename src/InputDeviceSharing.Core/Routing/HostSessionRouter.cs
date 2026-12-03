@@ -20,6 +20,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
     private readonly RoutingStateMachine _stateMachine;
     private readonly TimeSpan _reentryCooldown;
     private readonly TimeProvider _timeProvider;
+    private readonly Func<ProtocolMessage, CancellationToken, Task>? _additionalMessageHandler;
     private readonly Lock _sync = new();
     private readonly Channel<ProtocolMessage> _outgoingChannel = Channel.CreateUnbounded<ProtocolMessage>(
         new UnboundedChannelOptions
@@ -44,8 +45,16 @@ public sealed class HostSessionRouter : IAsyncDisposable
         ITransportSession session,
         PeerLinkConfig peerLink,
         TimeSpan? reentryCooldown = null,
-        TimeProvider? timeProvider = null)
-        : this(capture, displayTopology, session, new RoutingStateMachine(peerLink), reentryCooldown, timeProvider)
+        TimeProvider? timeProvider = null,
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
+        : this(
+            capture,
+            displayTopology,
+            session,
+            new RoutingStateMachine(peerLink),
+            reentryCooldown,
+            timeProvider,
+            additionalMessageHandler)
     {
     }
 
@@ -55,8 +64,16 @@ public sealed class HostSessionRouter : IAsyncDisposable
         ITransportSession session,
         IReadOnlyList<PeerLinkConfig> peerLinks,
         TimeSpan? reentryCooldown = null,
-        TimeProvider? timeProvider = null)
-        : this(capture, displayTopology, session, new RoutingStateMachine(peerLinks), reentryCooldown, timeProvider)
+        TimeProvider? timeProvider = null,
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
+        : this(
+            capture,
+            displayTopology,
+            session,
+            new RoutingStateMachine(peerLinks),
+            reentryCooldown,
+            timeProvider,
+            additionalMessageHandler)
     {
     }
 
@@ -66,7 +83,8 @@ public sealed class HostSessionRouter : IAsyncDisposable
         ITransportSession session,
         RoutingStateMachine stateMachine,
         TimeSpan? reentryCooldown = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
     {
         _capture = capture ?? throw new ArgumentNullException(nameof(capture));
         _displayTopology = displayTopology ?? throw new ArgumentNullException(nameof(displayTopology));
@@ -74,6 +92,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
         _stateMachine = stateMachine ?? throw new ArgumentNullException(nameof(stateMachine));
         _reentryCooldown = reentryCooldown ?? DefaultReentryCooldown;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _additionalMessageHandler = additionalMessageHandler;
         _publishedState = _stateMachine.State;
         _publishedActivePeerId = _stateMachine.ActiveRemotePeerId;
     }
@@ -391,7 +410,7 @@ public sealed class HostSessionRouter : IAsyncDisposable
         {
             await foreach (var message in _session.ReceiveAsync(cancellationToken).ConfigureAwait(false))
             {
-                HandleIncomingMessage(message);
+                await HandleIncomingMessageAsync(message, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -410,10 +429,26 @@ public sealed class HostSessionRouter : IAsyncDisposable
         }
     }
 
-    private void HandleIncomingMessage(ProtocolMessage message)
+    private async Task HandleIncomingMessageAsync(ProtocolMessage message, CancellationToken cancellationToken)
     {
         if (message is not FocusReturnMessage focusReturn)
         {
+            if (_additionalMessageHandler is { } handler)
+            {
+                try
+                {
+                    await handler(message, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    // クリップボード等の補助ハンドラ失敗で入力ルーティングやロックアウト防止機構を壊さない。
+                }
+            }
+
             return;
         }
 

@@ -14,6 +14,7 @@ public sealed class ClientSessionRouter : IAsyncDisposable
     private readonly IInputInjector _injector;
     private readonly IDisplayTopologyProvider _displayTopology;
     private readonly ITransportSession _session;
+    private readonly Func<ProtocolMessage, CancellationToken, Task>? _additionalMessageHandler;
     private readonly Lock _sync = new();
 
     private CancellationTokenSource? _cts;
@@ -28,11 +29,13 @@ public sealed class ClientSessionRouter : IAsyncDisposable
     public ClientSessionRouter(
         IInputInjector injector,
         IDisplayTopologyProvider displayTopology,
-        ITransportSession session)
+        ITransportSession session,
+        Func<ProtocolMessage, CancellationToken, Task>? additionalMessageHandler = null)
     {
         _injector = injector ?? throw new ArgumentNullException(nameof(injector));
         _displayTopology = displayTopology ?? throw new ArgumentNullException(nameof(displayTopology));
         _session = session ?? throw new ArgumentNullException(nameof(session));
+        _additionalMessageHandler = additionalMessageHandler;
     }
 
     public bool IsReceivingFocus
@@ -172,6 +175,25 @@ public sealed class ClientSessionRouter : IAsyncDisposable
 
             case ReleaseAllKeysMessage:
                 ReleaseKeysAndDeactivate();
+                break;
+
+            default:
+                if (_additionalMessageHandler is { } handler)
+                {
+                    try
+                    {
+                        await handler(message, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception)
+                    {
+                        // クリップボード等の補助ハンドラ失敗で入力注入やキー解放を妨げない。
+                    }
+                }
+
                 break;
         }
     }

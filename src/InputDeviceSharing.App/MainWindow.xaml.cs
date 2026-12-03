@@ -43,6 +43,16 @@ public partial class MainWindow : Window
         UpdateInputFieldStates(isRunning: _controller.IsRunning);
     }
 
+    private void OnClipboardSyncCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        _controller.ClipboardSyncEnabled = ClipboardSyncCheckBox.IsChecked == true;
+    }
+
     private async void OnStartClicked(object sender, RoutedEventArgs e)
     {
         string psk = PskPasswordBox.Password;
@@ -68,17 +78,18 @@ public partial class MainWindow : Window
 
         ScreenEdge exitEdge = GetSelectedEdge();
         SoftwareCursorMode cursorMode = GetSelectedSoftwareCursorMode();
+        bool enableClipboard = ClipboardSyncCheckBox.IsChecked == true;
         UpdateInputFieldStates(isRunning: true);
 
         try
         {
             if (isHost)
             {
-                await _controller.StartHostAsync(remoteHost, port, psk, exitEdge);
+                await _controller.StartHostAsync(remoteHost, port, psk, exitEdge, enableClipboard);
             }
             else
             {
-                await _controller.StartClientAsync(port, psk, cursorMode);
+                await _controller.StartClientAsync(port, psk, cursorMode, enableClipboard);
             }
         }
         catch (OperationCanceledException)
