@@ -232,6 +232,95 @@ public sealed class AudioJitterBufferTests
         Assert.Throws<ArgumentException>(() => buffer.PopNextFrame(new byte[TestFrameBytes - 1]));
     }
 
+    [Fact]
+    public void PopNextFrame_ConsecutiveEmptyUnderruns_ResyncsInsteadOfPermanentSilenceLock()
+    {
+        var buffer = new AudioJitterBuffer(frameBytes: TestFrameBytes, targetBufferFrames: 2, maxBufferFrames: 6);
+        var output = new byte[TestFrameBytes];
+
+        // 初期プライミングして seq 10, 11 を再生 -> nextExpected=12, バッファ空
+        buffer.Push(10, CreateFilled(0x10));
+        buffer.Push(11, CreateFilled(0x11));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.Equal(0, buffer.BufferedFrames);
+
+        // ネットワーク遅延で 5 フレーム分空のまま消費される（従来は nextExpected=17 まで進んでしまい以降永久破棄）
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(AudioPopResult.ConcealedPacketLoss, buffer.PopNextFrame(output));
+        }
+
+        // 3 回連続空アンダーランで再プライミングへ戻るため、4 回目以降は PrimingSilence になる
+        Assert.Equal(AudioPopResult.PrimingSilence, buffer.PopNextFrame(output));
+        Assert.True(buffer.ResyncCount >= 1);
+
+        // 遅れていた seq 12, 13 が到着しても破棄されず正常に再生復帰する
+        buffer.Push(12, CreateFilled(0x12));
+        buffer.Push(13, CreateFilled(0x13));
+
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.All(output, b => Assert.Equal(0x12, b));
+
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.All(output, b => Assert.Equal(0x13, b));
+    }
+
+    [Fact]
+    public void Push_ConsecutiveLateDropsWhileEmpty_ResyncsToIncomingSequenceStream()
+    {
+        var buffer = new AudioJitterBuffer(
+            frameBytes: TestFrameBytes,
+            targetBufferFrames: 2,
+            maxBufferFrames: 6,
+            maxConsecutiveEmptyUnderruns: 10,
+            lateDropResyncThreshold: 3);
+        var output = new byte[TestFrameBytes];
+
+        // seq 100, 101 でプライミングして両方消費 -> nextExpected=102, バッファ空
+        buffer.Push(100, CreateFilled(0x64));
+        buffer.Push(101, CreateFilled(0x65));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+
+        // 2 回空アンダーランして nextExpected=104 へ先行した状態を模擬
+        Assert.Equal(AudioPopResult.ConcealedPacketLoss, buffer.PopNextFrame(output));
+        Assert.Equal(AudioPopResult.ConcealedPacketLoss, buffer.PopNextFrame(output));
+
+        // 遅れている seq 101, 102, 103, 104 が到着 -> 3 回目の遅着で再同期され 103, 104 が取り込まれる
+        buffer.Push(101, CreateFilled(0x11));
+        buffer.Push(102, CreateFilled(0x22));
+        buffer.Push(103, CreateFilled(0x33));
+        buffer.Push(104, CreateFilled(0x44));
+
+        Assert.True(buffer.ResyncCount >= 1);
+        Assert.Equal(2, buffer.BufferedFrames);
+
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.All(output, b => Assert.Equal(0x33, b));
+
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.All(output, b => Assert.Equal(0x44, b));
+    }
+
+    [Fact]
+    public void Push_LargeForwardSequenceJump_FastForwardsNextExpectedSeqWithoutLongSilence()
+    {
+        var buffer = new AudioJitterBuffer(frameBytes: TestFrameBytes, targetBufferFrames: 2, maxBufferFrames: 6);
+        var output = new byte[TestFrameBytes];
+
+        buffer.Push(1, CreateFilled(0x01));
+        buffer.Push(2, CreateFilled(0x02));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+
+        // 大幅欠損で seq 500 へジャンプしても即座に追従して再生できる
+        buffer.Push(500, CreateFilled(0x7A));
+        Assert.Equal(AudioPopResult.Frame, buffer.PopNextFrame(output));
+        Assert.All(output, b => Assert.Equal(0x7A, b));
+        Assert.True(buffer.ResyncCount >= 1);
+    }
+
     private static byte[] CreateFilled(byte value)
     {
         var bytes = new byte[TestFrameBytes];

@@ -238,4 +238,19 @@ public sealed class SecureUdpMediaTransportTests
         Assert.Equal(testHeader, enumerator.Current.Header);
         Assert.Equal(testPayload, enumerator.Current.Payload.ToArray());
     }
+
+    [Theory]
+    [InlineData(SocketError.ConnectionReset, true)]
+    [InlineData(SocketError.MessageSize, true)]
+    [InlineData(SocketError.NetworkReset, true)]
+    [InlineData(SocketError.NetworkUnreachable, true)]
+    [InlineData(SocketError.HostUnreachable, true)]
+    [InlineData(SocketError.TimedOut, true)]
+    [InlineData(SocketError.Interrupted, true)]
+    [InlineData(SocketError.OperationAborted, false)]
+    [InlineData(SocketError.AddressAlreadyInUse, false)]
+    public void IsTransientReceiveSocketError_ClassifiesRecoverableErrors(SocketError error, bool expected)
+    {
+        Assert.Equal(expected, SecureUdpMediaTransport.IsTransientReceiveSocketError(error));
+    }
 }

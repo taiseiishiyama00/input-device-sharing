@@ -29,6 +29,8 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
     private long _lastPacketTimestampTicks;
     private long _receivedFramesCount;
     private long _silenceFramesCount;
+    private long _sinkErrorCount;
+    private long _receiveErrorCount;
 
     private CancellationTokenSource? _cts;
     private Task? _receiveLoopTask;
@@ -77,7 +79,13 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
 
     public long ConcealedFramesCount => _jitterBuffer.ConcealedFramesCount;
 
+    public long ResyncCount => _jitterBuffer.ResyncCount;
+
     public long SilenceFramesCount => Interlocked.Read(ref _silenceFramesCount);
+
+    public long SinkErrorCount => Interlocked.Read(ref _sinkErrorCount);
+
+    public long ReceiveErrorCount => Interlocked.Read(ref _receiveErrorCount);
 
     public event Action<bool>? GateStateChanged;
 
@@ -193,55 +201,75 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
     {
         var decodeBuffer = new byte[_jitterBuffer.FrameBytes];
 
-        try
+        while (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
         {
-            await foreach (var packet in _mediaTransport.ReceiveFramesAsync(cancellationToken).ConfigureAwait(false))
+            try
             {
-                if (packet.Header.MediaKind != MediaKind.Audio ||
-                    packet.Header.CodecId != _codec.CodecId ||
-                    packet.Payload.IsEmpty)
+                await foreach (var packet in _mediaTransport.ReceiveFramesAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    continue;
+                    if (packet.Header.MediaKind != MediaKind.Audio ||
+                        packet.Header.CodecId != _codec.CodecId ||
+                        packet.Payload.IsEmpty)
+                    {
+                        continue;
+                    }
+
+                    int decodedBytes;
+                    try
+                    {
+                        decodedBytes = _codec.Decode(packet.Payload.Span, decodeBuffer);
+                    }
+                    catch (Exception)
+                    {
+                        continue;
+                    }
+
+                    if (decodedBytes != _jitterBuffer.FrameBytes)
+                    {
+                        continue;
+                    }
+
+                    _jitterBuffer.Push(packet.Header.SequenceNumber, decodeBuffer.AsSpan(0, decodedBytes));
+
+                    bool gateOpened;
+                    lock (_sync)
+                    {
+                        _lastPacketTimestampTicks = Stopwatch.GetTimestamp();
+                        gateOpened = !_isGateActive;
+                        _isGateActive = true;
+                    }
+
+                    Interlocked.Increment(ref _receivedFramesCount);
+
+                    if (gateOpened)
+                    {
+                        GateStateChanged?.Invoke(true);
+                    }
                 }
 
-                int decodedBytes;
+                // トランスポートが正常終了した場合は受信ループも終了する
+                break;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                Interlocked.Increment(ref _receiveErrorCount);
                 try
                 {
-                    decodedBytes = _codec.Decode(packet.Payload.Span, decodeBuffer);
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception)
+                catch (OperationCanceledException)
                 {
-                    continue;
-                }
-
-                if (decodedBytes != _jitterBuffer.FrameBytes)
-                {
-                    continue;
-                }
-
-                _jitterBuffer.Push(packet.Header.SequenceNumber, decodeBuffer.AsSpan(0, decodedBytes));
-
-                bool gateOpened;
-                lock (_sync)
-                {
-                    _lastPacketTimestampTicks = Stopwatch.GetTimestamp();
-                    gateOpened = !_isGateActive;
-                    _isGateActive = true;
-                }
-
-                Interlocked.Increment(ref _receivedFramesCount);
-
-                if (gateOpened)
-                {
-                    GateStateChanged?.Invoke(true);
+                    break;
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception)
-        {
         }
     }
 
@@ -257,17 +285,18 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                // Windows 標準タイマー解像度 (15.625ms) 等で PeriodicTimer(10ms) の発火間隔が伸びても、
-                // Stopwatch 経過時間から本来出力すべきフレーム数を正確に算出し、64Hz 頭切れ・バッファ溢れを防ぐ。
+                // Windows 標準タイマー解像度 (15.625ms) 等で PeriodicTimer(10ms) の発火間隔が揺れても、
+                // Stopwatch 経過時間から本来出力すべきフレーム数を算出し、早期発火による過剰消費（先行ドリフト）を防ぐ。
                 TimeSpan elapsed = Stopwatch.GetElapsedTime(playoutOriginTicks);
-                long targetTickIndex = Math.Max(1, (long)(elapsed.Ticks / _playoutInterval.Ticks));
+                long targetTickIndex = elapsed.Ticks / _playoutInterval.Ticks;
                 long due = targetTickIndex - emittedTickIndex;
 
                 if (due <= 0)
                 {
-                    due = 1;
+                    continue;
                 }
-                else if (due > 6)
+
+                if (due > 6)
                 {
                     // スリープ復帰等で大幅に経過した場合は現在時刻へ追いつかせ、古いバースト出力を避ける
                     emittedTickIndex = targetTickIndex - 1;
@@ -313,23 +342,31 @@ public sealed class ClientAudioReceiver : IAsyncDisposable
             }
         }
 
-        if (shouldPlayout)
+        try
         {
-            var result = _jitterBuffer.PopNextFrame(playoutBuffer);
-            if (result == AudioPopResult.PrimingSilence)
+            if (shouldPlayout)
+            {
+                var result = _jitterBuffer.PopNextFrame(playoutBuffer);
+                if (result == AudioPopResult.PrimingSilence)
+                {
+                    _mediaSink.WriteSilence(1);
+                    Interlocked.Increment(ref _silenceFramesCount);
+                }
+                else
+                {
+                    _mediaSink.WriteFrame(playoutBuffer);
+                }
+            }
+            else
             {
                 _mediaSink.WriteSilence(1);
                 Interlocked.Increment(ref _silenceFramesCount);
             }
-            else
-            {
-                _mediaSink.WriteFrame(playoutBuffer);
-            }
         }
-        else
+        catch (Exception)
         {
-            _mediaSink.WriteSilence(1);
-            Interlocked.Increment(ref _silenceFramesCount);
+            // デバイス瞬断や再初期化中の一時エラーでプレイアウトループ自体を停止させない
+            Interlocked.Increment(ref _sinkErrorCount);
         }
     }
 

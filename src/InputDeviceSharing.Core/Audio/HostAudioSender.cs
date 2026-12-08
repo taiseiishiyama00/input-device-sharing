@@ -36,7 +36,9 @@ public sealed class HostAudioSender : IAsyncDisposable
     private PeerId? _activeRemotePeerId;
     private bool _isStreaming;
     private uint _sequenceNumber;
+    private long _capturedFramesCount;
     private long _sentFramesCount;
+    private long _sendErrorCount;
 
     private CancellationTokenSource? _cts;
     private Task? _captureLoopTask;
@@ -89,7 +91,11 @@ public sealed class HostAudioSender : IAsyncDisposable
         }
     }
 
+    public long CapturedFramesCount => Interlocked.Read(ref _capturedFramesCount);
+
     public long SentFramesCount => Interlocked.Read(ref _sentFramesCount);
+
+    public long SendErrorCount => Interlocked.Read(ref _sendErrorCount);
 
     public event Action<AudioRoutingMode, bool>? StateChanged;
 
@@ -334,66 +340,88 @@ public sealed class HostAudioSender : IAsyncDisposable
 
     private async Task RunCaptureLoopAsync(CancellationToken cancellationToken)
     {
-        try
+        while (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
         {
-            await foreach (var frame in _mediaSource.ReadFramesAsync(cancellationToken).ConfigureAwait(false))
+            try
             {
-                if (!IsStreaming || frame.Payload.IsEmpty)
+                await foreach (var frame in _mediaSource.ReadFramesAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    continue;
-                }
+                    Interlocked.Increment(ref _capturedFramesCount);
 
-                var rawLength = frame.Payload.Length;
-                var bufferSize = Math.Max(rawLength, ProtocolConstants.DefaultAudioFrameBytes);
-                var rented = ArrayPool<byte>.Shared.Rent(bufferSize);
-                try
-                {
-                    var encodedLength = _codec.Encode(frame.Payload.Span, rented.AsSpan(0, bufferSize));
-                    if (encodedLength <= 0)
+                    if (!IsStreaming || frame.Payload.IsEmpty)
                     {
                         continue;
                     }
 
-                    var seq = unchecked(++_sequenceNumber);
-                    var timestampUs = frame.Header.TimestampMicroseconds > 0
-                        ? frame.Header.TimestampMicroseconds
-                        : GetMonotonicMicroseconds();
+                    var rawLength = frame.Payload.Length;
+                    var bufferSize = Math.Max(rawLength, ProtocolConstants.DefaultAudioFrameBytes);
+                    var rented = ArrayPool<byte>.Shared.Rent(bufferSize);
+                    try
+                    {
+                        var encodedLength = _codec.Encode(frame.Payload.Span, rented.AsSpan(0, bufferSize));
+                        if (encodedLength <= 0)
+                        {
+                            continue;
+                        }
 
-                    var header = new MediaFrameHeader(
-                        SessionId: _sessionId,
-                        StreamId: _streamId,
-                        MediaKind: MediaKind.Audio,
-                        CodecId: _codec.CodecId,
-                        Flags: frame.Header.Flags,
-                        SequenceNumber: seq,
-                        TimestampMicroseconds: timestampUs);
+                        var seq = unchecked(++_sequenceNumber);
+                        var timestampUs = frame.Header.TimestampMicroseconds > 0
+                            ? frame.Header.TimestampMicroseconds
+                            : GetMonotonicMicroseconds();
 
-                    await _mediaTransport.SendFrameAsync(
-                        header,
-                        rented.AsMemory(0, encodedLength),
-                        cancellationToken).ConfigureAwait(false);
+                        var header = new MediaFrameHeader(
+                            SessionId: _sessionId,
+                            StreamId: _streamId,
+                            MediaKind: MediaKind.Audio,
+                            CodecId: _codec.CodecId,
+                            Flags: frame.Header.Flags,
+                            SequenceNumber: seq,
+                            TimestampMicroseconds: timestampUs);
 
-                    Interlocked.Increment(ref _sentFramesCount);
+                        await _mediaTransport.SendFrameAsync(
+                            header,
+                            rented.AsMemory(0, encodedLength),
+                            cancellationToken).ConfigureAwait(false);
+
+                        Interlocked.Increment(ref _sentFramesCount);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception)
+                    {
+                        // 一時的な UDP 送信エラー時はキャプチャを継続し、マイクのウォーム状態を維持する。
+                        Interlocked.Increment(ref _sendErrorCount);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+                // ソースが正常終了した場合はループも終了する
+                break;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
                 {
                     break;
                 }
-                catch (Exception)
-                {
-                    // 一時的な UDP 送信エラー時はキャプチャを継続し、マイクのウォーム状態を維持する。
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(rented);
-                }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception)
-        {
         }
     }
 

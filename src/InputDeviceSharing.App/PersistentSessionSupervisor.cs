@@ -52,7 +52,9 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
     private volatile SoftwareCursorOverlay? _activeSoftwareCursor;
     private volatile ClipboardSyncService? _activeClipboardSync;
     private volatile HostAudioSender? _activeHostAudio;
+    private volatile WasapiAudioCaptureSource? _activeHostAudioSource;
     private volatile ClientAudioReceiver? _activeClientAudio;
+    private volatile WasapiAudioOutputSink? _activeClientAudioSink;
     private volatile SecureUdpMediaTransport? _activeMediaTransport;
     private volatile HostSessionRouter? _activeHostRouter;
     private volatile ClientSessionRouter? _activeClientRouter;
@@ -133,12 +135,25 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         string audioText;
         if (_activeHostAudio is { } hostAudio)
         {
-            audioText = $"マイク送信: [{hostAudio.Mode} / {(hostAudio.IsStreaming ? "送信中" : "無音待機")}] {hostAudio.SentFramesCount}f";
+            var source = _activeHostAudioSource;
+            string captureState = source is { IsCapturing: false }
+                ? "マイク復旧中"
+                : hostAudio.IsStreaming ? "送信中" : "無音待機";
+            long recoveries = source?.RecoveryCount ?? 0;
+            string recoverySuffix = recoveries > 0 ? $" 復旧:{recoveries}" : string.Empty;
+            audioText = $"マイク送信: [{hostAudio.Mode} / {captureState}] 取込:{hostAudio.CapturedFramesCount}f 送信:{hostAudio.SentFramesCount}f{recoverySuffix}";
         }
         else if (_activeClientAudio is { } clientAudio)
         {
+            var sink = _activeClientAudioSink;
             long dropped = _activeMediaTransport?.DroppedInvalidPacketCount ?? 0;
-            audioText = $"仮想マイク: [{(clientAudio.IsGateActive ? "音声出力中" : "無音維持")}] 受信:{clientAudio.ReceivedFramesCount}f 補間:{clientAudio.ConcealedFramesCount} 破棄:{dropped}";
+            long recoveries = sink?.RecoveryCount ?? 0;
+            string sinkState = sink is { IsPlaying: false }
+                ? "出力復旧中"
+                : clientAudio.IsGateActive ? "音声出力中" : "無音維持";
+            string extraSuffix = (clientAudio.ResyncCount > 0 ? $" 再同期:{clientAudio.ResyncCount}" : string.Empty)
+                + (recoveries > 0 ? $" 復旧:{recoveries}" : string.Empty);
+            audioText = $"仮想マイク: [{sinkState}] 受信:{clientAudio.ReceivedFramesCount}f 補間:{clientAudio.ConcealedFramesCount} 破棄:{dropped}{extraSuffix}";
         }
         else if (!string.IsNullOrEmpty(_audioNote))
         {
@@ -393,13 +408,14 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         };
 
         SecureUdpMediaTransport? mediaTransport = null;
+        WasapiAudioCaptureSource? audioSource = null;
         HostAudioSender? hostAudio = null;
 
         try
         {
             if (settings.AudioSharingEnabled && session is SecureTcpSession secureSession)
             {
-                (mediaTransport, hostAudio) = await TryStartHostAudioAsync(
+                (mediaTransport, audioSource, hostAudio) = await TryStartHostAudioAsync(
                     settings,
                     secureSession,
                     attemptCt).ConfigureAwait(false);
@@ -438,6 +454,7 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
             _activeInputHook = hook;
             _activeClipboardSync = clipboardSync;
             _activeMediaTransport = mediaTransport;
+            _activeHostAudioSource = audioSource;
             _activeHostAudio = hostAudio;
             _activeHostRouter = router;
 
@@ -459,6 +476,7 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         {
             _activeHostRouter = null;
             _activeHostAudio = null;
+            _activeHostAudioSource = null;
             _activeMediaTransport = null;
             _activeClipboardSync = null;
             _activeInputHook = null;
@@ -536,13 +554,14 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         };
 
         SecureUdpMediaTransport? mediaTransport = null;
+        WasapiAudioOutputSink? audioSink = null;
         ClientAudioReceiver? clientAudio = null;
 
         try
         {
             if (settings.AudioSharingEnabled && session is SecureTcpSession secureSession)
             {
-                (mediaTransport, clientAudio) = await TryStartClientAudioAsync(
+                (mediaTransport, audioSink, clientAudio) = await TryStartClientAudioAsync(
                     settings,
                     secureSession,
                     attemptCt).ConfigureAwait(false);
@@ -600,6 +619,7 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
             _activeSoftwareCursor = overlay;
             _activeClipboardSync = clipboardSync;
             _activeMediaTransport = mediaTransport;
+            _activeClientAudioSink = audioSink;
             _activeClientAudio = clientAudio;
             _activeClientRouter = router;
 
@@ -614,6 +634,7 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         {
             _activeClientRouter = null;
             _activeClientAudio = null;
+            _activeClientAudioSink = null;
             _activeMediaTransport = null;
             _activeClipboardSync = null;
             _activeSoftwareCursor = null;
@@ -634,126 +655,196 @@ public sealed class PersistentSessionSupervisor : IAsyncDisposable
         }
     }
 
-    private async Task<(SecureUdpMediaTransport?, HostAudioSender?)> TryStartHostAudioAsync(
+    private async Task<(SecureUdpMediaTransport?, WasapiAudioCaptureSource?, HostAudioSender?)> TryStartHostAudioAsync(
         AppSettings settings,
         SecureTcpSession secureSession,
         CancellationToken ct)
     {
-        SecureUdpMediaTransport? mediaTransport = null;
-        HostAudioSender? hostAudio = null;
-        try
+        const int maxAttempts = 3;
+        Exception? lastException = null;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            IPAddress? targetIp = secureSession.RemoteAddress;
-            if (targetIp is null && IPAddress.TryParse(settings.RemoteHost, out var parsedIp))
-            {
-                targetIp = parsedIp;
-            }
+            SecureUdpMediaTransport? mediaTransport = null;
+            WasapiAudioCaptureSource? audioSource = null;
+            HostAudioSender? hostAudio = null;
 
-            if (targetIp is null)
-            {
-                _audioNote = "宛先 IP 解決不可";
-                return (null, null);
-            }
-
-            byte[] udpKey = new byte[AesGcmMediaPacketCipher.KeySize];
             try
             {
-                secureSession.CopyUdpMediaKey(udpKey);
-                mediaTransport = new SecureUdpMediaTransport(
-                    IPAddress.Any,
-                    bindPort: 0,
-                    sessionId: secureSession.SessionId,
-                    udpMediaKey: udpKey,
-                    remoteEndPoint: new IPEndPoint(targetIp, settings.Port));
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(udpKey);
-            }
+                IPAddress? targetIp = secureSession.RemoteAddress;
+                if (targetIp is null && IPAddress.TryParse(settings.RemoteHost, out var parsedIp))
+                {
+                    targetIp = parsedIp;
+                }
 
-            var audioSource = new WasapiAudioCaptureSource(secureSession.SessionId);
-            var codec = new PcmS16LeCodec();
-            hostAudio = new HostAudioSender(
-                audioSource,
-                mediaTransport,
-                secureSession,
-                codec,
-                secureSession.RemotePeerId,
-                secureSession.SessionId);
-            hostAudio.SetMode(_settings.AudioRoutingMode);
-            await hostAudio.StartAsync(settings.CaptureDeviceId, ct).ConfigureAwait(false);
-            _audioNote = string.Empty;
-            return (mediaTransport, hostAudio);
+                if (targetIp is null)
+                {
+                    _audioNote = "宛先 IP 解決不可";
+                    return (null, null, null);
+                }
+
+                byte[] udpKey = new byte[AesGcmMediaPacketCipher.KeySize];
+                try
+                {
+                    secureSession.CopyUdpMediaKey(udpKey);
+                    mediaTransport = new SecureUdpMediaTransport(
+                        IPAddress.Any,
+                        bindPort: 0,
+                        sessionId: secureSession.SessionId,
+                        udpMediaKey: udpKey,
+                        remoteEndPoint: new IPEndPoint(targetIp, settings.Port));
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(udpKey);
+                }
+
+                audioSource = new WasapiAudioCaptureSource(secureSession.SessionId);
+                var codec = new PcmS16LeCodec();
+                hostAudio = new HostAudioSender(
+                    audioSource,
+                    mediaTransport,
+                    secureSession,
+                    codec,
+                    secureSession.RemotePeerId,
+                    secureSession.SessionId);
+                hostAudio.SetMode(_settings.AudioRoutingMode);
+                await hostAudio.StartAsync(settings.CaptureDeviceId, ct).ConfigureAwait(false);
+                _audioNote = string.Empty;
+                return (mediaTransport, audioSource, hostAudio);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await DisposeHostAudioAttemptAsync(hostAudio, audioSource, mediaTransport).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastException = ex;
+                await DisposeHostAudioAttemptAsync(hostAudio, audioSource, mediaTransport).ConfigureAwait(false);
+
+                // スリープ復帰直後やデバイス切替直後の一時的な初期化失敗を吸収する
+                if (attempt < maxAttempts)
+                {
+                    await Task.Delay(250 * attempt, ct).ConfigureAwait(false);
+                }
+            }
         }
-        catch (Exception ex)
+
+        _audioNote = $"マイク起動スキップ ({lastException?.Message})";
+        return (null, null, null);
+    }
+
+    private async Task<(SecureUdpMediaTransport?, WasapiAudioOutputSink?, ClientAudioReceiver?)> TryStartClientAudioAsync(
+        AppSettings settings,
+        SecureTcpSession secureSession,
+        CancellationToken ct)
+    {
+        const int maxAttempts = 3;
+        Exception? lastException = null;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            _audioNote = $"マイク起動スキップ ({ex.Message})";
-            if (hostAudio is not null)
+            string? renderDeviceId = ResolveClientRenderDeviceId(settings.RenderDeviceId);
+            if (string.IsNullOrWhiteSpace(renderDeviceId))
             {
-                await hostAudio.DisposeAsync().ConfigureAwait(false);
+                if (attempt < maxAttempts)
+                {
+                    await Task.Delay(250 * attempt, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                _audioNote = "VB-Cable 未検出（仮想マイク待機スキップ）";
+                return (null, null, null);
             }
 
-            if (mediaTransport is not null)
-            {
-                await mediaTransport.DisposeAsync().ConfigureAwait(false);
-            }
+            SecureUdpMediaTransport? mediaTransport = null;
+            WasapiAudioOutputSink? audioSink = null;
+            ClientAudioReceiver? clientAudio = null;
 
-            return (null, null);
+            try
+            {
+                byte[] udpKey = new byte[AesGcmMediaPacketCipher.KeySize];
+                try
+                {
+                    secureSession.CopyUdpMediaKey(udpKey);
+                    mediaTransport = new SecureUdpMediaTransport(
+                        IPAddress.Any,
+                        bindPort: settings.Port,
+                        sessionId: secureSession.SessionId,
+                        udpMediaKey: udpKey);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(udpKey);
+                }
+
+                audioSink = new WasapiAudioOutputSink();
+                var codec = new PcmS16LeCodec();
+                clientAudio = new ClientAudioReceiver(mediaTransport, audioSink, codec);
+                await clientAudio.StartAsync(renderDeviceId, ct).ConfigureAwait(false);
+                _audioNote = string.Empty;
+                return (mediaTransport, audioSink, clientAudio);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await DisposeClientAudioAttemptAsync(clientAudio, audioSink, mediaTransport).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastException = ex;
+                await DisposeClientAudioAttemptAsync(clientAudio, audioSink, mediaTransport).ConfigureAwait(false);
+
+                // 再接続直後の UDP ポート解放待ちやオーディオエンドポイント準備遅延を吸収する
+                if (attempt < maxAttempts)
+                {
+                    await Task.Delay(250 * attempt, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        _audioNote = $"出力スキップ ({lastException?.Message})";
+        return (null, null, null);
+    }
+
+    private static async Task DisposeHostAudioAttemptAsync(
+        HostAudioSender? hostAudio,
+        WasapiAudioCaptureSource? audioSource,
+        SecureUdpMediaTransport? mediaTransport)
+    {
+        if (hostAudio is not null)
+        {
+            await hostAudio.DisposeAsync().ConfigureAwait(false);
+        }
+        else if (audioSource is not null)
+        {
+            await audioSource.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (mediaTransport is not null)
+        {
+            await mediaTransport.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    private async Task<(SecureUdpMediaTransport?, ClientAudioReceiver?)> TryStartClientAudioAsync(
-        AppSettings settings,
-        SecureTcpSession secureSession,
-        CancellationToken ct)
+    private static async Task DisposeClientAudioAttemptAsync(
+        ClientAudioReceiver? clientAudio,
+        WasapiAudioOutputSink? audioSink,
+        SecureUdpMediaTransport? mediaTransport)
     {
-        string? renderDeviceId = ResolveClientRenderDeviceId(settings.RenderDeviceId);
-        if (string.IsNullOrWhiteSpace(renderDeviceId))
+        if (clientAudio is not null)
         {
-            _audioNote = "VB-Cable 未検出（仮想マイク待機スキップ）";
-            return (null, null);
+            await clientAudio.DisposeAsync().ConfigureAwait(false);
+        }
+        else if (audioSink is not null)
+        {
+            await audioSink.DisposeAsync().ConfigureAwait(false);
         }
 
-        SecureUdpMediaTransport? mediaTransport = null;
-        ClientAudioReceiver? clientAudio = null;
-        try
+        if (mediaTransport is not null)
         {
-            byte[] udpKey = new byte[AesGcmMediaPacketCipher.KeySize];
-            try
-            {
-                secureSession.CopyUdpMediaKey(udpKey);
-                mediaTransport = new SecureUdpMediaTransport(
-                    IPAddress.Any,
-                    bindPort: settings.Port,
-                    sessionId: secureSession.SessionId,
-                    udpMediaKey: udpKey);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(udpKey);
-            }
-
-            var audioSink = new WasapiAudioOutputSink();
-            var codec = new PcmS16LeCodec();
-            clientAudio = new ClientAudioReceiver(mediaTransport, audioSink, codec);
-            await clientAudio.StartAsync(renderDeviceId, ct).ConfigureAwait(false);
-            _audioNote = string.Empty;
-            return (mediaTransport, clientAudio);
-        }
-        catch (Exception ex)
-        {
-            _audioNote = $"出力スキップ ({ex.Message})";
-            if (clientAudio is not null)
-            {
-                await clientAudio.DisposeAsync().ConfigureAwait(false);
-            }
-
-            if (mediaTransport is not null)
-            {
-                await mediaTransport.DisposeAsync().ConfigureAwait(false);
-            }
-
-            return (null, null);
+            await mediaTransport.DisposeAsync().ConfigureAwait(false);
         }
     }
 

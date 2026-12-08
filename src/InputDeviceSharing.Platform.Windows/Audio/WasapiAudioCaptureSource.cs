@@ -9,23 +9,42 @@ namespace InputDeviceSharing.Platform.Windows.Audio;
 
 /// <summary>
 /// WASAPI 共有モードによる低遅延マイクキャプチャソース（<see cref="IMediaSource"/> 実装）。
+/// デバイス瞬断・既定マイク変更・WASAPI キャプチャ停止／無応答を検知した際は、
+/// ストリームを閉じずにバックグラウンドで自動再オープンして送信を継続する。
 /// </summary>
 public sealed class WasapiAudioCaptureSource : IMediaSource
 {
     private const int CaptureBufferMilliseconds = 10;
     private const int ChannelCapacity = 16;
+    private static readonly TimeSpan WatchdogPollInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan CaptureStallTimeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan RecoveryDebounceDelay = TimeSpan.FromMilliseconds(150);
 
     private readonly uint _sessionId;
     private readonly byte _streamId;
     private readonly Lock _syncLock = new();
     private readonly Channel<MediaFrame> _frameChannel;
+    private readonly Channel<string> _recoverySignalChannel;
 
     private MMDevice? _device;
     private WasapiCapture? _capture;
     private CaptureFrameAccumulator? _accumulator;
     private TaskCompletionSource? _recordingStoppedTcs;
+    private EventHandler<WaveInEventArgs>? _dataAvailableHandler;
+    private EventHandler<StoppedEventArgs>? _recordingStoppedHandler;
+    private AudioEndpointNotificationWatcher? _endpointWatcher;
+    private CancellationTokenSource? _lifecycleCts;
+    private Task? _recoveryLoopTask;
+
+    private string? _requestedDeviceId;
+    private string? _activeDeviceId;
+    private string? _activeDeviceName;
+    private string? _lastError;
     private long _startTimestampTicks;
+    private long _lastDataTimestampTicks;
+    private long _recoveryCount;
     private uint _nextSequenceNumber;
+    private int _generation;
     private bool _started;
     private bool _disposed;
 
@@ -39,9 +58,50 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
             SingleReader = false,
             SingleWriter = false,
         });
+        _recoverySignalChannel = Channel.CreateBounded<string>(new BoundedChannelOptions(1)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = false,
+        });
     }
 
     public MediaFormat Format => PcmResampler.UnifiedAudioFormat;
+
+    public long RecoveryCount => Interlocked.Read(ref _recoveryCount);
+
+    public bool IsCapturing
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _started && !_disposed && _capture is not null;
+            }
+        }
+    }
+
+    public string? ActiveDeviceName
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _activeDeviceName;
+            }
+        }
+    }
+
+    public string? LastError
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _lastError;
+            }
+        }
+    }
 
     public Task StartAsync(string? deviceId, CancellationToken cancellationToken)
     {
@@ -56,53 +116,29 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
                 throw new InvalidOperationException("キャプチャは既に開始されています。");
             }
 
-            MMDevice? device = null;
-            WasapiCapture? capture = null;
+            _requestedDeviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+            _startTimestampTicks = Stopwatch.GetTimestamp();
+            _nextSequenceNumber = 0;
 
-            try
-            {
-                using var enumerator = new MMDeviceEnumerator();
-                device = string.IsNullOrWhiteSpace(deviceId)
-                    ? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia)
-                    : enumerator.GetDevice(deviceId);
+            OpenCaptureLocked(_requestedDeviceId);
 
-                capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: CaptureBufferMilliseconds);
-                WaveFormat waveFormat = capture.WaveFormat;
-                var accumulator = new CaptureFrameAccumulator(
-                    waveFormat.SampleRate,
-                    waveFormat.Channels,
-                    waveFormat.BitsPerSample,
-                    PcmResampler.IsIeeeFloat(waveFormat));
+            _started = true;
+            _lifecycleCts = new CancellationTokenSource();
+            var lifecycleToken = _lifecycleCts.Token;
 
-                _device = device;
-                _capture = capture;
-                _accumulator = accumulator;
-                _recordingStoppedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                _startTimestampTicks = Stopwatch.GetTimestamp();
-                _nextSequenceNumber = 0;
-
-                capture.DataAvailable += OnDataAvailable;
-                capture.RecordingStopped += OnRecordingStopped;
-
-                capture.StartRecording();
-                _started = true;
-            }
-            catch
-            {
-                if (capture is not null)
+            _endpointWatcher = new AudioEndpointNotificationWatcher(
+                DataFlow.Capture,
+                getTargetDeviceId: () => _requestedDeviceId,
+                getActiveDeviceId: () =>
                 {
-                    capture.DataAvailable -= OnDataAvailable;
-                    capture.RecordingStopped -= OnRecordingStopped;
-                    capture.Dispose();
-                }
+                    lock (_syncLock)
+                    {
+                        return _activeDeviceId;
+                    }
+                },
+                onRelevantChange: RequestRecovery);
 
-                device?.Dispose();
-                _capture = null;
-                _device = null;
-                _accumulator = null;
-                _recordingStoppedTcs = null;
-                throw;
-            }
+            _recoveryLoopTask = Task.Run(() => RunWatchdogAndRecoveryLoopAsync(lifecycleToken), CancellationToken.None);
         }
 
         return Task.CompletedTask;
@@ -115,9 +151,10 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
 
     public async ValueTask DisposeAsync()
     {
-        WasapiCapture? capture;
-        MMDevice? device;
-        TaskCompletionSource? stoppedTcs;
+        CancellationTokenSource? lifecycleCts;
+        Task? recoveryLoopTask;
+        AudioEndpointNotificationWatcher? endpointWatcher;
+        CaptureResources resources;
 
         lock (_syncLock)
         {
@@ -127,24 +164,152 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
             }
 
             _disposed = true;
-            capture = _capture;
-            device = _device;
-            stoppedTcs = _recordingStoppedTcs;
+            _generation++;
+            lifecycleCts = _lifecycleCts;
+            recoveryLoopTask = _recoveryLoopTask;
+            endpointWatcher = _endpointWatcher;
+            _lifecycleCts = null;
+            _recoveryLoopTask = null;
+            _endpointWatcher = null;
+            resources = DetachCaptureResourcesLocked();
+        }
+
+        endpointWatcher?.Dispose();
+        _recoverySignalChannel.Writer.TryComplete();
+
+        if (lifecycleCts is not null)
+        {
+            try
+            {
+                await lifecycleCts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        await DisposeCaptureResourcesAsync(resources).ConfigureAwait(false);
+
+        if (recoveryLoopTask is not null)
+        {
+            try
+            {
+                await recoveryLoopTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        lifecycleCts?.Dispose();
+        _frameChannel.Writer.TryComplete();
+    }
+
+    private void OpenCaptureLocked(string? deviceId)
+    {
+        MMDevice? device = null;
+        WasapiCapture? capture = null;
+        EventHandler<WaveInEventArgs>? dataHandler = null;
+        EventHandler<StoppedEventArgs>? stoppedHandler = null;
+
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            device = string.IsNullOrWhiteSpace(deviceId)
+                ? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia)
+                : enumerator.GetDevice(deviceId);
+
+            capture = new WasapiCapture(device, useEventSync: true, audioBufferMillisecondsLength: CaptureBufferMilliseconds);
+            WaveFormat waveFormat = capture.WaveFormat;
+            var accumulator = new CaptureFrameAccumulator(
+                waveFormat.SampleRate,
+                waveFormat.Channels,
+                waveFormat.BitsPerSample,
+                PcmResampler.IsIeeeFloat(waveFormat));
+
+            int generation = ++_generation;
+            var stoppedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            dataHandler = (_, e) => OnDataAvailable(generation, e);
+            stoppedHandler = (_, e) => OnRecordingStopped(generation, stoppedTcs, e);
+
+            _device = device;
+            _capture = capture;
+            _accumulator = accumulator;
+            _recordingStoppedTcs = stoppedTcs;
+            _dataAvailableHandler = dataHandler;
+            _recordingStoppedHandler = stoppedHandler;
+            _activeDeviceId = TryReadDeviceId(device);
+            _activeDeviceName = TryReadDeviceFriendlyName(device);
+            _lastError = null;
+            Interlocked.Exchange(ref _lastDataTimestampTicks, Stopwatch.GetTimestamp());
+
+            capture.DataAvailable += dataHandler;
+            capture.RecordingStopped += stoppedHandler;
+
+            capture.StartRecording();
+        }
+        catch
+        {
+            if (capture is not null)
+            {
+                if (dataHandler is not null)
+                {
+                    capture.DataAvailable -= dataHandler;
+                }
+
+                if (stoppedHandler is not null)
+                {
+                    capture.RecordingStopped -= stoppedHandler;
+                }
+
+                capture.Dispose();
+            }
+
+            device?.Dispose();
             _capture = null;
             _device = null;
             _accumulator = null;
             _recordingStoppedTcs = null;
+            _dataAvailableHandler = null;
+            _recordingStoppedHandler = null;
+            _activeDeviceId = null;
+            _activeDeviceName = null;
+            throw;
         }
+    }
 
-        if (capture is not null)
+    private CaptureResources DetachCaptureResourcesLocked()
+    {
+        var resources = new CaptureResources(
+            _capture,
+            _device,
+            _recordingStoppedTcs,
+            _dataAvailableHandler,
+            _recordingStoppedHandler);
+
+        _capture = null;
+        _device = null;
+        _accumulator = null;
+        _recordingStoppedTcs = null;
+        _dataAvailableHandler = null;
+        _recordingStoppedHandler = null;
+        _activeDeviceId = null;
+        _activeDeviceName = null;
+
+        return resources;
+    }
+
+    private static async Task DisposeCaptureResourcesAsync(CaptureResources resources)
+    {
+        if (resources.Capture is not null)
         {
             try
             {
-                capture.StopRecording();
+                resources.Capture.StopRecording();
 
-                if (stoppedTcs is not null)
+                if (resources.StoppedTcs is not null)
                 {
-                    await Task.WhenAny(stoppedTcs.Task, Task.Delay(500)).ConfigureAwait(false);
+                    await Task.WhenAny(resources.StoppedTcs.Task, Task.Delay(500)).ConfigureAwait(false);
                 }
             }
             catch
@@ -153,27 +318,210 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
             }
             finally
             {
-                capture.DataAvailable -= OnDataAvailable;
-                capture.RecordingStopped -= OnRecordingStopped;
-                capture.Dispose();
+                if (resources.DataHandler is not null)
+                {
+                    resources.Capture.DataAvailable -= resources.DataHandler;
+                }
+
+                if (resources.StoppedHandler is not null)
+                {
+                    resources.Capture.RecordingStopped -= resources.StoppedHandler;
+                }
+
+                try
+                {
+                    resources.Capture.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
 
-        device?.Dispose();
-        _frameChannel.Writer.TryComplete();
+        try
+        {
+            resources.Device?.Dispose();
+        }
+        catch
+        {
+        }
     }
 
-    private void OnDataAvailable(object? sender, WaveInEventArgs e)
+    private void RequestRecovery(string reason)
     {
-        if (e.BytesRecorded <= 0)
+        lock (_syncLock)
         {
-            return;
+            if (_disposed || !_started)
+            {
+                return;
+            }
         }
 
+        _recoverySignalChannel.Writer.TryWrite(reason);
+    }
+
+    private async Task RunWatchdogAndRecoveryLoopAsync(CancellationToken ct)
+    {
+        int consecutiveFailures = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                string? triggerReason = await WaitForRecoveryTriggerOrPollAsync(consecutiveFailures, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (triggerReason is null)
+                {
+                    continue;
+                }
+
+                // デバイス切替時の連続通知を 1 回の再オープンへまとめる
+                await Task.Delay(RecoveryDebounceDelay, ct).ConfigureAwait(false);
+                while (_recoverySignalChannel.Reader.TryRead(out _))
+                {
+                }
+
+                bool recovered = await TryReopenCaptureAsync(ct).ConfigureAwait(false);
+                if (recovered)
+                {
+                    consecutiveFailures = 0;
+                    Interlocked.Increment(ref _recoveryCount);
+                }
+                else
+                {
+                    consecutiveFailures++;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                consecutiveFailures++;
+            }
+        }
+    }
+
+    private async Task<string?> WaitForRecoveryTriggerOrPollAsync(int consecutiveFailures, CancellationToken ct)
+    {
+        if (_recoverySignalChannel.Reader.TryRead(out string? pendingReason))
+        {
+            return pendingReason;
+        }
+
+        bool needsReopenNow;
+        bool isStalled = false;
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            needsReopenNow = _capture is null;
+            if (!needsReopenNow)
+            {
+                long lastTicks = Interlocked.Read(ref _lastDataTimestampTicks);
+                isStalled = Stopwatch.GetElapsedTime(lastTicks) >= CaptureStallTimeout;
+            }
+        }
+
+        if (isStalled)
+        {
+            return "キャプチャ無応答を検知";
+        }
+
+        TimeSpan waitDuration = needsReopenNow
+            ? ComputeRetryBackoff(consecutiveFailures)
+            : WatchdogPollInterval;
+
+        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        pollCts.CancelAfter(waitDuration);
+        try
+        {
+            if (await _recoverySignalChannel.Reader.WaitToReadAsync(pollCts.Token).ConfigureAwait(false) &&
+                _recoverySignalChannel.Reader.TryRead(out string? signaledReason))
+            {
+                return signaledReason;
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return needsReopenNow ? "デバイス復旧リトライ" : null;
+        }
+
+        return null;
+    }
+
+    private async Task<bool> TryReopenCaptureAsync(CancellationToken ct)
+    {
+        CaptureResources previousResources;
+        string? requestedDeviceId;
+
+        lock (_syncLock)
+        {
+            if (_disposed || ct.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            _generation++;
+            requestedDeviceId = _requestedDeviceId;
+            previousResources = DetachCaptureResourcesLocked();
+        }
+
+        await DisposeCaptureResourcesAsync(previousResources).ConfigureAwait(false);
+
+        lock (_syncLock)
+        {
+            if (_disposed || ct.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            try
+            {
+                OpenCaptureLocked(requestedDeviceId);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastError = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    internal static TimeSpan ComputeRetryBackoff(int consecutiveFailures)
+    {
+        int clamped = Math.Clamp(consecutiveFailures, 0, 3);
+        int delayMs = clamped switch
+        {
+            0 => 500,
+            1 => 1000,
+            2 => 2000,
+            _ => 3000,
+        };
+        return TimeSpan.FromMilliseconds(delayMs);
+    }
+
+    private void OnDataAvailable(int generation, WaveInEventArgs e)
+    {
         CaptureFrameAccumulator? accumulator;
         lock (_syncLock)
         {
-            if (_disposed || _accumulator is null)
+            if (_disposed || generation != _generation || _accumulator is null)
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _lastDataTimestampTicks, Stopwatch.GetTimestamp());
+            if (e.BytesRecorded <= 0)
             {
                 return;
             }
@@ -204,23 +552,55 @@ public sealed class WasapiAudioCaptureSource : IMediaSource
         _frameChannel.Writer.TryWrite(frame);
     }
 
-    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
+    private void OnRecordingStopped(int generation, TaskCompletionSource stoppedTcs, StoppedEventArgs e)
     {
-        _recordingStoppedTcs?.TrySetResult();
+        stoppedTcs.TrySetResult();
 
-        bool isDisposed;
+        bool shouldRecover = false;
         lock (_syncLock)
         {
-            isDisposed = _disposed;
+            if (generation == _generation && !_disposed)
+            {
+                _lastError = e.Exception?.Message ?? "キャプチャが予期せず停止しました";
+                shouldRecover = true;
+            }
         }
 
-        if (!isDisposed && e.Exception is not null)
+        if (shouldRecover)
         {
-            _frameChannel.Writer.TryComplete(e.Exception);
-        }
-        else
-        {
-            _frameChannel.Writer.TryComplete();
+            // ストリームチャネルは閉じず、バックグラウンドで自動再オープンして送信を継続する
+            RequestRecovery(_lastError ?? "RecordingStopped");
         }
     }
+
+    private static string? TryReadDeviceId(MMDevice device)
+    {
+        try
+        {
+            return device.ID;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryReadDeviceFriendlyName(MMDevice device)
+    {
+        try
+        {
+            return device.FriendlyName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private readonly record struct CaptureResources(
+        WasapiCapture? Capture,
+        MMDevice? Device,
+        TaskCompletionSource? StoppedTcs,
+        EventHandler<WaveInEventArgs>? DataHandler,
+        EventHandler<StoppedEventArgs>? StoppedHandler);
 }

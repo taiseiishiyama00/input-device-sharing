@@ -1,7 +1,8 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\InputDeviceSharing.Protocol\InputDeviceSharing.Protocol.csproj" />
+    <InternalsVisibleTo Include="InputDeviceSharing.Transport.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

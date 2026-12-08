@@ -152,6 +152,20 @@ public sealed class AudioPlayoutQualityTests
     }
 
     [Fact]
+    public void SmoothingWaveProvider_Read_UpdatesLastReadTimestampForStallWatchdog()
+    {
+        var mixFormat = WaveFormat.CreateIeeeFloatWaveFormat(48_000, 2);
+        var waveProvider = new SmoothingWaveProvider(mixFormat, prebufferMilliseconds: 20);
+        long initialTicks = waveProvider.LastReadTimestampTicks;
+
+        Thread.Sleep(5);
+        byte[] outBuf = new byte[480 * mixFormat.BlockAlign];
+        waveProvider.Read(outBuf, 0, outBuf.Length);
+
+        Assert.True(waveProvider.LastReadTimestampTicks > initialTicks);
+    }
+
+    [Fact]
     public async Task RealTimeEncryptedUdpPlayout_500msContinuousSineWave_ZeroOverflowAndContinuousWaveform()
     {
         var hostPeer = new PeerId("host-rt-audio");

@@ -479,6 +479,121 @@ public sealed class AudioRouterIntegrationTests
         Assert.Equal(sentAfterDisconnect, sender.SentFramesCount);
     }
 
+    [Fact]
+    public async Task TransientNetworkStallShorterThanInactivityTimeout_ResyncsAndResumesAudioWithoutReconnect()
+    {
+        await using var mediaPair = new InMemoryMediaTransportPair();
+        await using var mediaSink = new FakeMediaSink();
+        var codec = new PcmS16LeCodec();
+
+        // inactivitySilenceTimeout(500ms) より短い 120ms 遅延を発生させても、
+        // ジッターバッファが永久無音ロックに陥らず再同期して音声復帰することを検証する。
+        await using var receiver = new ClientAudioReceiver(
+            mediaPair.ClientTransport,
+            mediaSink,
+            codec,
+            new AudioJitterBuffer(targetBufferFrames: 2, maxBufferFrames: 12),
+            playoutInterval: TimeSpan.FromMilliseconds(10),
+            inactivitySilenceTimeout: TimeSpan.FromMilliseconds(500));
+
+        await receiver.StartAsync("virtual-mic-1");
+
+        for (uint seq = 1; seq <= 4; seq++)
+        {
+            await mediaPair.HostTransport.SendFrameAsync(
+                new MediaFrameHeader(TestSessionId, 1, MediaKind.Audio, CodecId.PcmS16Le, 0, seq, seq * 10_000L),
+                CreatePatternBytes(0x21));
+        }
+
+        await WaitUntilAsync(() => mediaSink.NonZeroWrittenFrameCount >= 3);
+
+        // 120ms 無送信（inactivitySilenceTimeout 未満だがプレイアウトは何度も空アンダーランする）
+        await Task.Delay(120);
+        mediaSink.ClearRecordedOutput();
+
+        // 元の連番の続き（seq 5..12）を 10ms 間隔で送出しても全フレーム破棄にならず再生復帰する
+        for (uint seq = 5; seq <= 12; seq++)
+        {
+            await mediaPair.HostTransport.SendFrameAsync(
+                new MediaFrameHeader(TestSessionId, 1, MediaKind.Audio, CodecId.PcmS16Le, 0, seq, seq * 10_000L),
+                CreatePatternBytes(0x5A));
+            await Task.Delay(10);
+        }
+
+        await WaitUntilAsync(() => mediaSink.NonZeroWrittenFrameCount >= 4);
+        Assert.True(receiver.ResyncCount >= 1);
+        Assert.All(mediaSink.GetNonZeroWrittenFrames()[0], b => Assert.Equal(0x5A, b));
+    }
+
+    [Fact]
+    public async Task TransientSinkWriteException_DoesNotKillPlayoutLoop()
+    {
+        await using var mediaPair = new InMemoryMediaTransportPair();
+        await using var flakySink = new FlakyMediaSink(failWriteFrameCount: 2);
+        var codec = new PcmS16LeCodec();
+
+        await using var receiver = new ClientAudioReceiver(
+            mediaPair.ClientTransport,
+            flakySink,
+            codec,
+            new AudioJitterBuffer(targetBufferFrames: 2, maxBufferFrames: 12),
+            playoutInterval: TimeSpan.FromMilliseconds(10),
+            inactivitySilenceTimeout: TimeSpan.FromMilliseconds(500));
+
+        await receiver.StartAsync("virtual-mic-1");
+
+        for (uint seq = 1; seq <= 8; seq++)
+        {
+            await mediaPair.HostTransport.SendFrameAsync(
+                new MediaFrameHeader(TestSessionId, 1, MediaKind.Audio, CodecId.PcmS16Le, 0, seq, seq * 10_000L),
+                CreatePatternBytes(0x63));
+        }
+
+        await WaitUntilAsync(() => flakySink.SuccessfulFrameCount >= 4);
+        Assert.Equal(2, receiver.SinkErrorCount);
+    }
+
+    private sealed class FlakyMediaSink : Core.Abstractions.IMediaSink
+    {
+        private int _remainingFailures;
+        private int _successfulFrameCount;
+
+        public FlakyMediaSink(int failWriteFrameCount)
+        {
+            _remainingFailures = failWriteFrameCount;
+        }
+
+        public int SuccessfulFrameCount => Volatile.Read(ref _successfulFrameCount);
+
+        public Core.Abstractions.MediaFormat Format { get; } = new(
+            MediaKind.Audio,
+            CodecId.PcmS16Le,
+            ProtocolConstants.DefaultAudioSampleRate,
+            ProtocolConstants.DefaultAudioChannels,
+            ProtocolConstants.DefaultAudioBitsPerSample);
+
+        public Task OpenAsync(string deviceId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void WriteFrame(ReadOnlySpan<byte> payload)
+        {
+            if (Interlocked.Decrement(ref _remainingFailures) >= 0)
+            {
+                throw new InvalidOperationException("Simulated transient WASAPI device error.");
+            }
+
+            if (payload.IndexOfAnyExcept((byte)0) >= 0)
+            {
+                Interlocked.Increment(ref _successfulFrameCount);
+            }
+        }
+
+        public void WriteSilence(int frameCount)
+        {
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private static async Task ForwardControlMessagesAsync(
         InMemoryTransportSession clientSession,
         ClientAudioReceiver receiver,

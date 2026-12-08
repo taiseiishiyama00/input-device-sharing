@@ -86,4 +86,30 @@ public sealed class WasapiAudioDeviceEnumeratorTests
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => sink.OpenAsync(string.Empty, CancellationToken.None));
     }
+
+    [Theory]
+    [InlineData(0, 500)]
+    [InlineData(1, 1000)]
+    [InlineData(2, 2000)]
+    [InlineData(3, 3000)]
+    [InlineData(10, 3000)]
+    public void WasapiAudioCaptureSource_ComputeRetryBackoff_CapsAtThreeSeconds(int failures, int expectedMs)
+    {
+        Assert.Equal(TimeSpan.FromMilliseconds(expectedMs), WasapiAudioCaptureSource.ComputeRetryBackoff(failures));
+    }
+
+    [Fact]
+    public async Task WasapiAudioDevices_ExposeInitialHealthProperties()
+    {
+        await using var source = new WasapiAudioCaptureSource();
+        await using var sink = new WasapiAudioOutputSink();
+
+        Assert.False(source.IsCapturing);
+        Assert.Equal(0, source.RecoveryCount);
+        Assert.Null(source.LastError);
+
+        Assert.False(sink.IsPlaying);
+        Assert.Equal(0, sink.RecoveryCount);
+        Assert.Null(sink.LastError);
+    }
 }

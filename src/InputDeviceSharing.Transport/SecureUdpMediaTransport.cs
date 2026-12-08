@@ -13,16 +13,20 @@ namespace InputDeviceSharing.Transport;
 /// </summary>
 public sealed class SecureUdpMediaTransport : IMediaTransport
 {
+    private const int SioUdpConnReset = -1744830452;
+
     private readonly UdpClient _udpClient;
     private readonly AesGcmMediaPacketCipher _cipher;
     private readonly IPEndPoint? _remoteEndPoint;
     private readonly CancellationTokenSource _disposeCts = new();
     private long _droppedInvalidPacketCount;
+    private long _transientSocketErrorCount;
     private int _disposed;
 
     public int BoundPort { get; }
     public IPEndPoint? RemoteEndPoint => _remoteEndPoint;
     public long DroppedInvalidPacketCount => Interlocked.Read(ref _droppedInvalidPacketCount);
+    public long TransientSocketErrorCount => Interlocked.Read(ref _transientSocketErrorCount);
 
     public SecureUdpMediaTransport(
         IPAddress bindAddress,
@@ -45,6 +49,7 @@ public sealed class SecureUdpMediaTransport : IMediaTransport
         try
         {
             _udpClient = new UdpClient(new IPEndPoint(bindAddress, bindPort));
+            DisableUdpConnResetOnWindows(_udpClient);
             BoundPort = ((IPEndPoint)_udpClient.Client.LocalEndPoint!).Port;
         }
         catch
@@ -107,14 +112,26 @@ public sealed class SecureUdpMediaTransport : IMediaTransport
                 {
                     yield break;
                 }
-                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset && !ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
-                {
-                    // 相手ポート未起動時の ICMP Port Unreachable (WSAECONNRESET) は無視して受信継続する
-                    continue;
-                }
-                catch (SocketException) when (Volatile.Read(ref _disposed) != 0 || _disposeCts.IsCancellationRequested)
+                catch (SocketException) when (Volatile.Read(ref _disposed) != 0 || _disposeCts.IsCancellationRequested || cancellationToken.IsCancellationRequested)
                 {
                     yield break;
+                }
+                catch (SocketException ex) when (IsTransientReceiveSocketError(ex.SocketErrorCode))
+                {
+                    Interlocked.Increment(ref _transientSocketErrorCount);
+                    if (ex.SocketErrorCode is not (SocketError.ConnectionReset or SocketError.MessageSize))
+                    {
+                        try
+                        {
+                            await Task.Delay(50, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                        {
+                            yield break;
+                        }
+                    }
+
+                    continue;
                 }
 
                 bool decrypted;
@@ -176,4 +193,32 @@ public sealed class SecureUdpMediaTransport : IMediaTransport
         _cipher.Dispose();
         _disposeCts.Dispose();
     }
+
+    private static void DisableUdpConnResetOnWindows(UdpClient udpClient)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            // Windows の UDP ソケットは ICMP Port Unreachable で ReceiveAsync に WSAECONNRESET を返すため無効化する
+            udpClient.Client.IOControl((IOControlCode)SioUdpConnReset, [0, 0, 0, 0], null);
+        }
+        catch
+        {
+        }
+    }
+
+    internal static bool IsTransientReceiveSocketError(SocketError error) => error is
+        SocketError.ConnectionReset or
+        SocketError.MessageSize or
+        SocketError.NetworkReset or
+        SocketError.NetworkUnreachable or
+        SocketError.HostUnreachable or
+        SocketError.TimedOut or
+        SocketError.Interrupted or
+        SocketError.WouldBlock or
+        SocketError.TryAgain;
 }
